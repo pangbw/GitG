@@ -956,6 +956,8 @@ pub struct GitGApp {
     pub requested_size: Option<(f32, f32)>,
     /// 是否已经调用过 set_window_size（保证只调一次）。
     pub size_applied: bool,
+    /// 尺寸来源（flag / env / default），仅用于启动日志。
+    pub size_source: Option<&'static str>,
 }
 
 impl GitGApp {
@@ -973,7 +975,9 @@ impl GitGApp {
         app.requested_zoom = Some(zoom);
         app.zoom_source = Some(source);
         let env_size = std::env::var("GITG_SIZE").ok();
-        app.requested_size = parse_size(&args, env_size.as_deref());
+        let (size, size_source) = parse_size_setting(&args, env_size.as_deref());
+        app.requested_size = size;
+        app.size_source = Some(size_source);
         if let Some(argument) = first_positional_arg(&args) {
             let path = PathBuf::from(argument);
             if let Err(err) = app.open_repo(&path) {
@@ -1723,28 +1727,51 @@ pub fn parse_zoom_setting(args: &[String], env_value: Option<&str>) -> (f32, &'s
     (1.0, "default")
 }
 
-/// 解析窗口初始逻辑尺寸：命令行 `--size WxH` 优先，其次环境变量 `GITG_SIZE`；非法值忽略。
-/// 结果夹在最小设计尺寸 900×600 之上，避免把窗口缩到布局放不下。
-pub fn parse_size(args: &[String], env_value: Option<&str>) -> Option<(f32, f32)> {
-    let mut raw: Option<String> = None;
+/// 解析窗口初始逻辑尺寸：命令行 `--size WxH` 优先，其次环境变量 `GITG_SIZE`，只认小写 x 分隔。
+/// 非法值打印 warning 并回落到下一来源；都没有返回 (None, "default")，使用默认 1100×720。
+pub fn parse_size_setting(args: &[String], env_value: Option<&str>) -> (Option<(f32, f32)>, &'static str) {
+    let mut flag_raw: Option<&str> = None;
     let mut i = 0;
     while i < args.len() {
-        if args[i] == "--size" && i + 1 < args.len() {
-            raw = Some(args[i + 1].clone());
+        if args[i] == "--size" {
+            if i + 1 < args.len() {
+                flag_raw = Some(args[i + 1].as_str());
+            } else {
+                eprintln!("[gitg] --size 缺少参数，已忽略");
+            }
             break;
         }
         if let Some(rest) = args[i].strip_prefix("--size=") {
-            raw = Some(rest.to_string());
+            flag_raw = Some(rest);
             break;
         }
         i += 1;
     }
-    let raw = raw.or_else(|| env_value.map(|s| s.trim().to_string()))?;
-    let (w, h) = raw.split_once(['x', 'X'])?;
+    if let Some(raw) = flag_raw {
+        match parse_size_value(raw) {
+            Some(v) => return (Some(v), "flag"),
+            None => eprintln!("[gitg] 忽略非法 --size 值：{raw}（应为 WxH，如 1138x779）"),
+        }
+    }
+    if let Some(raw) = env_value {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            match parse_size_value(trimmed) {
+                Some(v) => return (Some(v), "env"),
+                None => eprintln!("[gitg] 忽略非法 GITG_SIZE 值：{raw}（应为 WxH，如 1138x779）"),
+            }
+        }
+    }
+    (None, "default")
+}
+
+/// 解析 `WxH` 字符串（只认小写 x），宽高都必须是正数。
+fn parse_size_value(raw: &str) -> Option<(f32, f32)> {
+    let (w, h) = raw.split_once('x')?;
     let w = w.trim().parse::<f32>().ok()?;
     let h = h.trim().parse::<f32>().ok()?;
-    if w.is_finite() && h.is_finite() && w >= 100.0 && h >= 100.0 {
-        Some((w.max(900.0), h.max(600.0)))
+    if w.is_finite() && h.is_finite() && w >= 1.0 && h >= 1.0 {
+        Some((w, h))
     } else {
         None
     }
@@ -1783,7 +1810,10 @@ impl GitGApp {
             self.size_applied = true;
             if let Some((w, h)) = self.requested_size {
                 ui.set_window_size(w, h);
-                eprintln!("[gitg] requested_size={w:.0}x{h:.0} -> set_window_size applied");
+                eprintln!(
+                    "[gitg] requested_size={w:.0}x{h:.0} source={} -> set_window_size applied",
+                    self.size_source.unwrap_or("default")
+                );
             }
         }
     }
@@ -1813,10 +1843,12 @@ impl GitGApp {
             return;
         }
         self.last_diag_key = Some(key);
+        let (req_w, req_h) = self.requested_size.unwrap_or((1100.0, 720.0));
         eprintln!(
-            "[gitg] window={w:.0}x{h:.0} scale_factor={scale_factor:.2} display_scale={display_scale:.2} zoom={zoom:.2} applied_zoom={:.2} source={} monitor={mon_key:?}",
+            "[gitg] window={w:.0}x{h:.0} scale_factor={scale_factor:.2} display_scale={display_scale:.2} zoom={zoom:.2} applied_zoom={:.2} source={} requested_size={req_w:.0}x{req_h:.0} size_source={} monitor={mon_key:?}",
             self.requested_zoom.unwrap_or(1.0),
-            self.zoom_source.unwrap_or("default")
+            self.zoom_source.unwrap_or("default"),
+            self.size_source.unwrap_or("default")
         );
     }
 }
@@ -2401,14 +2433,16 @@ mod tests {
     }
 
     #[test]
-    fn parse_size_handles_flags_env_and_bounds() {
+    fn parse_size_setting_handles_flags_env_and_invalid() {
         let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(parse_size(&a(&["--size", "1138x779", "/repo"]), None), Some((1138.0, 779.0)));
-        assert_eq!(parse_size(&a(&["--size=1200X800"]), None), Some((1200.0, 800.0)));
-        assert_eq!(parse_size(&a(&["/repo"]), Some("1138x779")), Some((1138.0, 779.0)));
-        assert_eq!(parse_size(&a(&["/repo"]), None), None);
-        assert_eq!(parse_size(&a(&["--size", "bad"]), None), None);
-        assert_eq!(parse_size(&[], Some("500x400")), Some((900.0, 600.0)));
+        assert_eq!(parse_size_setting(&a(&["--size", "1138x779", "/repo"]), None), (Some((1138.0, 779.0)), "flag"));
+        assert_eq!(parse_size_setting(&a(&["--size=1200x800"]), None), (Some((1200.0, 800.0)), "flag"));
+        assert_eq!(parse_size_setting(&a(&["/repo"]), Some("1138x779")), (Some((1138.0, 779.0)), "env"));
+        assert_eq!(parse_size_setting(&a(&["/repo"]), None), (None, "default"));
+        // 只认小写 x；非法值回退到下一来源。
+        assert_eq!(parse_size_setting(&a(&["--size", "1200X800"]), None), (None, "default"));
+        assert_eq!(parse_size_setting(&a(&["--size", "bad"]), Some("1138x779")), (Some((1138.0, 779.0)), "env"));
+        assert_eq!(parse_size_setting(&[], Some("abc")), (None, "default"));
     }
 
     #[test]

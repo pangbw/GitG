@@ -295,15 +295,20 @@ fn render_row(
                     .text_color(theme.muted_foreground);
 
                 if let RowKind::Change(EntryKind::Renamed) = &row.kind {
+                    let name = row
+                        .path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| row.path.to_string_lossy().into_owned());
                     let old = row
                         .old_path
                         .as_ref()
                         .map(|path| path.to_string_lossy().into_owned())
                         .unwrap_or_default();
-                    ui.text(format!("{old} → {}", row.path.to_string_lossy()))
-                        .font_medium()
-                        .truncate()
-                        .w_fill();
+                    ui.text(name).font_medium().truncate().w_fill();
+                    if !old.is_empty() {
+                        ui.text(format!("← {old}")).text_sm().muted().truncate().w(72.0);
+                    }
                 } else {
                     let name = row
                         .path

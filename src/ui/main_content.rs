@@ -43,11 +43,21 @@ fn graph_column_width(rows: &[GraphRow]) -> f32 {
     (lane_x(max_lane) + 10.0).max(GRAPH_MIN_WIDTH)
 }
 
-fn head_label(snapshot: Option<&Snapshot>) -> String {
+fn head_label(snapshot: Option<&Snapshot>, meta: Option<&crate::git::types::RepoMeta>) -> String {
     match snapshot.map(|snapshot| &snapshot.head) {
         Some(HeadState::Normal { branch, .. }) => branch.clone(),
         Some(HeadState::Detached { oid }) => format!("HEAD@{}", short_hash(oid)),
-        Some(HeadState::Unborn) | None => "HEAD".to_string(),
+        Some(HeadState::Unborn) => meta
+            .and_then(|meta| {
+                meta.worktrees
+                    .iter()
+                    .find(|worktree| worktree.is_current)
+                    .or_else(|| meta.worktrees.first())
+            })
+            .and_then(|worktree| worktree.branch.clone())
+            .filter(|branch| !branch.is_empty())
+            .unwrap_or_else(|| "HEAD".to_string()),
+        None => "HEAD".to_string(),
     }
 }
 
@@ -219,7 +229,7 @@ pub fn render(ui: &mut Ui<'_>, app: &mut GitGApp) {
     let selected_commit = view.selected_commit.clone();
     let rows = &session.graph;
     let graph_width = graph_column_width(rows);
-    let head_text = head_label(session.snapshot.as_ref());
+    let head_text = head_label(session.snapshot.as_ref(), session.meta.as_ref());
     let mut filter_clicked = false;
     let mut sync_action = None;
 

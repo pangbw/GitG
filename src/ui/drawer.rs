@@ -394,7 +394,9 @@ fn render_body(ui: &mut Ui<'_>, session: &RepoSession, view: &mut ViewState, hei
                 .items_center()
                 .justify_center()
                 .children(|ui| {
-                    ui.text("未选择对象").text_sm().muted();
+                    ui.text("在提交图点一行，或在左栏选中一个文件查看详情")
+                        .text_sm()
+                        .muted();
                 });
         }
     }
