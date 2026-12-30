@@ -136,7 +136,7 @@ impl ThemeMode {
     /// 显示当前模式的小切换按钮标签。
     pub fn icon(self) -> &'static str {
         match self {
-            ThemeMode::Night => "☾",
+            ThemeMode::Night => "◐",
             ThemeMode::Day => "☀",
         }
     }
@@ -930,6 +930,8 @@ pub struct GitGApp {
     pub last_focused: Option<bool>,
     /// 上次推送给 CPUI 的主题，以便仅在变化时应用。
     pub applied_theme: Option<ThemeMode>,
+    /// 是否已经做过一次「逻辑视口过小时自动补偿缩放」的检查。
+    pub view_scale_checked: bool,
 }
 
 impl GitGApp {
@@ -1629,9 +1631,31 @@ impl GitGApp {
     }
 }
 
+/// 设计稿的最小逻辑视口（与 main.rs 的 min_size 一致）。
+const MIN_VIEW_W: f32 = 900.0;
+const MIN_VIEW_H: f32 = 600.0;
+
+impl GitGApp {
+    /// 逻辑视口小于最小设计尺寸时（小屏 + 高 DPI 上报，例如 WSLg 把 1440×864 的屏报成 2×），
+    /// 把界面缩放补偿回物理像素尺寸，避免布局只露出左上角、抽屉和提交框被挤出窗口。
+    fn compensate_small_viewport(&mut self, ui: &mut Ui<'_>) {
+        if self.view_scale_checked {
+            return;
+        }
+        self.view_scale_checked = true;
+        let (w, h) = ui.window_size();
+        let zoom = ui.zoom().max(0.01);
+        let display_scale = ui.scale_factor() / zoom;
+        if display_scale > 1.0 && (w < MIN_VIEW_W || h < MIN_VIEW_H) {
+            ui.set_zoom((1.0 / display_scale).max(0.5));
+        }
+    }
+}
+
 impl App for GitGApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         self.apply_theme(ui);
+        self.compensate_small_viewport(ui);
         self.process_events();
         self.handle_dropped_files(ui);
 
@@ -2166,7 +2190,7 @@ mod tests {
         let mut fonts = cpui::FontSet::default();
         fonts.ui = vec![
             cpui::FontSpec::Bytes(include_bytes!("../assets/fonts/Inter-Regular.ttf")),
-            cpui::FontSpec::Bytes(include_bytes!("../assets/fonts/NotoSansSC-Subset.ttf")),
+            cpui::FontSpec::Bytes(include_bytes!("../assets/fonts/NotoSansSC-Regular.ttf")),
         ];
         fonts.mono = vec![cpui::FontSpec::Bytes(include_bytes!(
             "../assets/fonts/Inter-Regular.ttf"
@@ -3853,7 +3877,7 @@ mod tests {
         let mode = ThemeMode::default();
         assert_eq!(mode, ThemeMode::Night);
         assert_eq!(mode.appearance(), Appearance::Dark);
-        assert_eq!(mode.icon(), "☾");
+        assert_eq!(mode.icon(), "◐");
         assert!(mode.toggle_tooltip().contains("晴昼"));
 
         let day = mode.toggled();

@@ -8,7 +8,7 @@ use cpui::{Appearance, Options, Theme};
 fn main() -> Result<(), cpui::Error> {
     let options = Options::new("GitG")
         .size(1100, 720)
-        .min_size(720, 480)
+        .min_size(900, 600)
         .centered()
         .themes(Theme::light(), Theme::dark())
         .appearance(Appearance::Dark)
@@ -16,7 +16,7 @@ fn main() -> Result<(), cpui::Error> {
             "../assets/fonts/Inter-Regular.ttf"
         )))
         .font(cpui::FontSpec::Bytes(include_bytes!(
-            "../assets/fonts/NotoSansSC-Subset.ttf"
+            "../assets/fonts/NotoSansSC-Regular.ttf"
         )));
 
     cpui::run(options, app::GitGApp::from_args())

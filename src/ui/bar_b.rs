@@ -414,7 +414,7 @@ fn render_worktree_row(
                     )
                     .children_with_response(|ui| {
                         if info.is_current {
-                            ui.text("▸")
+                            ui.text("▷")
                                 .text_sm()
                                 .font_bold()
                                 .text_color(theme.accent);
