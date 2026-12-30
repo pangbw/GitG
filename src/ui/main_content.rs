@@ -1,7 +1,9 @@
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cpui::{
-    Align, Color, CursorIcon, LineCap, Painter, Path, Place, Rect, StrokeStyle, Style, Theme, Ui,
+    Align, Color, CursorIcon, FileDialog, LineCap, Painter, Path, Place, Rect, StrokeStyle, Style,
+    Theme, Ui,
 };
 
 use crate::app::{
@@ -53,19 +55,150 @@ fn short_hash(hash: &str) -> String {
     hash.chars().take(7).collect()
 }
 
+fn recent_display_name(path: &std::path::Path) -> String {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+fn render_empty_state(ui: &mut Ui<'_>, app: &mut GitGApp) {
+    let theme = ui.theme();
+    let hovering = ui.files_hovering();
+    let mut open_dialog = false;
+    let mut open_path: Option<PathBuf> = None;
+    let mut remove_path: Option<PathBuf> = None;
+    let border_color = if hovering {
+        theme.accent
+    } else {
+        theme.border
+    };
+    let border_width = if hovering { 2.0 } else { 1.0 };
+
+    ui.column()
+        .fill()
+        .items_center()
+        .justify_center()
+        .bg(theme.background)
+        .children(|ui| {
+            ui.container(
+                Style::column()
+                    .w(460.0)
+                    .p(24.0)
+                    .items_center()
+                    .gap(10.0)
+                    .rounded(theme.radius_lg)
+                    .bg(theme.surface)
+                    .border(border_width, border_color),
+            )
+            .children(|ui| {
+                ui.text("打开一个 Git 仓库")
+                    .text_size(24.0)
+                    .font_bold()
+                    .text_color(theme.foreground);
+                ui.text("选择本地仓库文件夹，或把文件夹拖进窗口")
+                    .text_sm()
+                    .text_color(theme.muted_foreground);
+                if hovering {
+                    ui.text("松开以打开仓库")
+                        .text_sm()
+                        .text_color(theme.accent);
+                }
+                let open_button = ui.button("打开仓库").primary();
+                if open_button.clicked() {
+                    open_dialog = true;
+                }
+
+                if !app.recent.is_empty() {
+                    ui.container(Style::column().h(4.0)).children(|_| {});
+                    ui.text("最近打开")
+                        .text_sm()
+                        .text_color(theme.muted_foreground);
+                    for path in &app.recent {
+                        let name = recent_display_name(path);
+                        let row_bg = theme.background;
+                        let hover_bg = theme.surface.mix(theme.accent, 0.12);
+                        ui.row()
+                            .w_fill()
+                            .items_center()
+                            .gap(6.0)
+                            .children(|ui| {
+                                let (_, response) = ui
+                                    .container(
+                                        Style::row()
+                                            .fill()
+                                            .items_center()
+                                            .px(10.0)
+                                            .py(7.0)
+                                            .rounded(theme.radius_sm)
+                                            .bg(row_bg),
+                                    )
+                                    .hover(move |style| style.bg(hover_bg))
+                                    .children_with_response(|ui| {
+                                        ui.column()
+                                            .w_fill()
+                                            .gap(2.0)
+                                            .overflow_hidden()
+                                            .children(|ui| {
+                                                ui.text(&name)
+                                                    .text_sm()
+                                                    .font_medium()
+                                                    .text_color(theme.foreground)
+                                                    .truncate()
+                                                    .w_fill();
+                                                ui.text(path.display())
+                                                    .text_size(11.0)
+                                                    .text_color(theme.muted_foreground)
+                                                    .truncate()
+                                                    .w_fill();
+                                            });
+                                    });
+                                if response.hovered() {
+                                    ui.set_cursor(CursorIcon::Pointer);
+                                }
+                                if response.clicked() {
+                                    open_path = Some(path.clone());
+                                }
+                                let remove = ui
+                                    .button("×")
+                                    .small()
+                                    .ghost()
+                                    .tooltip("从最近列表移除");
+                                if remove.clicked() {
+                                    remove_path = Some(path.clone());
+                                }
+                            });
+                    }
+                }
+            });
+        });
+
+    if open_dialog {
+        ui.show_file_dialog(
+            super::bar_b::OPEN_REPO_DIALOG,
+            FileDialog::open_folder().title("打开仓库"),
+        );
+    }
+    if let Some(path) = remove_path {
+        app.remove_recent(&path);
+    }
+    if let Some(path) = open_path {
+        if let Err(err) = app.open_repo(&path) {
+            app.view.toast = Some(Toast::error(err.user_message));
+        }
+    }
+}
+
 /// 右侧提交图视图。
 pub fn render(ui: &mut Ui<'_>, app: &mut GitGApp) {
     let theme = ui.theme();
-    let GitGApp { repos, active, view } = app;
+    if app.current().is_none() {
+        render_empty_state(ui, app);
+        return;
+    }
+    let GitGApp { repos, active, view, .. } = app;
     let Some(session) = repos.get_mut(*active) else {
-        ui.column()
-            .fill()
-            .items_center()
-            .justify_center()
-            .gap(8)
-            .children(|ui| {
-                ui.text("打开仓库（T14 完善）").text_sm().muted();
-            });
         return;
     };
 

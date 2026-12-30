@@ -1,5 +1,6 @@
 mod app;
 mod git;
+mod recent;
 mod ui;
 
 use cpui::Options;

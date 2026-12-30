@@ -6,7 +6,7 @@ mod modal;
 mod sidebar;
 mod sync_bar;
 
-use cpui::{Style, Ui};
+use cpui::{Place, Style, Ui};
 
 use crate::app::{GitGApp, ToastKind};
 
@@ -54,6 +54,26 @@ pub fn render(ui: &mut Ui<'_>, app: &mut GitGApp) {
             .children(|ui| {
                 ui.text(message).text_sm().text_color(foreground);
             });
+        }
+
+        if ui.files_hovering() {
+            let (window_width, _) = ui.window_size();
+            let width = 240.0_f32.min((window_width - 32.0).max(120.0));
+            let x = ((window_width - width) / 2.0).max(16.0);
+            ui.overlay(Place::At(x, 12.0))
+                .w(width)
+                .p(8)
+                .items_center()
+                .justify_center()
+                .rounded(theme.radius)
+                .border(1.0, theme.accent)
+                .bg(theme.surface)
+                .shadow(8, 2, theme.shadow)
+                .children(|ui| {
+                    ui.text("松开以打开仓库")
+                        .text_sm()
+                        .text_color(theme.accent);
+                });
         }
     });
 }

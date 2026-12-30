@@ -16,12 +16,13 @@ pub const WORKTREE_ROW_HEIGHT: f32 = 30.0;
 pub const BAR_B_HEIGHT: f32 = REPO_ROW_HEIGHT + WORKTREE_ROW_HEIGHT;
 pub const BAR_B_TOTAL_HEIGHT: f32 = BAR_B_HEIGHT + 1.0;
 
-const OPEN_REPO_DIALOG: &str = "gitg.open_repo";
+pub const OPEN_REPO_DIALOG: &str = "gitg.open_repo";
 const SYNC_BUTTON_HEIGHT: f32 = 23.0;
 const SYNC_PROGRESS_WIDTH: f32 = 70.0;
 
 enum BarAction {
     ActivateRepo(usize),
+    CloseRepo(usize),
     OpenPath(PathBuf),
     WorktreePath(PathBuf),
     Toast(String),
@@ -136,8 +137,10 @@ pub fn render(ui: &mut Ui<'_>, app: &mut GitGApp) {
 
     let mut actions = Vec::new();
     {
-        let GitGApp { repos, active, view } = app;
-        render_repo_row(ui, repos, *active, &mut actions);
+        let GitGApp {
+            repos, active, view, ..
+        } = app;
+        render_repo_row(ui, repos, *active, view, &mut actions);
         if let Some(session) = repos.get(*active) {
             render_worktree_row(ui, session, view, &mut actions);
         }
@@ -155,6 +158,7 @@ pub fn render(ui: &mut Ui<'_>, app: &mut GitGApp) {
 fn apply_action(app: &mut GitGApp, action: BarAction) {
     match action {
         BarAction::ActivateRepo(index) => app.activate_repo(index),
+        BarAction::CloseRepo(index) => app.close_repo(index),
         BarAction::OpenPath(path) | BarAction::WorktreePath(path) => {
             if let Err(err) = app.open_repo(&path) {
                 app.view.toast = Some(crate::app::Toast::error(err.user_message));
@@ -196,9 +200,12 @@ fn render_repo_row(
     ui: &mut Ui<'_>,
     repos: &[RepoSession],
     active: usize,
+    view: &mut ViewState,
     actions: &mut Vec<BarAction>,
 ) {
     let theme = ui.theme();
+    let prev_hover = view.hover_repo_tab;
+    let mut hover_now = None;
     ui.row()
         .w_fill()
         .h(REPO_ROW_HEIGHT)
@@ -218,6 +225,8 @@ fn render_repo_row(
                 } else {
                     theme.surface
                 };
+                let show_close = prev_hover == Some(index);
+                let mut close_clicked = false;
                 let (_, response) = ui
                     .container(
                         Style::column()
@@ -231,17 +240,28 @@ fn render_repo_row(
                             .w_fill()
                             .h(REPO_ROW_HEIGHT - 2.0)
                             .items_center()
+                            .gap(4.0)
                             .overflow_hidden()
                             .children(|ui| {
                                 ui.text(&session.name)
                                     .text_sm()
                                     .truncate()
-                                    .w(150.0)
+                                    .w(if show_close { 130.0 } else { 150.0 })
                                     .text_color(if is_active {
                                         theme.foreground
                                     } else {
                                         theme.muted_foreground
                                     });
+                                if show_close {
+                                    let close = ui
+                                        .button("×")
+                                        .small()
+                                        .ghost()
+                                        .tooltip("关闭仓库");
+                                    if close.clicked() {
+                                        close_clicked = true;
+                                    }
+                                }
                             });
                         ui.container(
                             Style::default()
@@ -252,7 +272,12 @@ fn render_repo_row(
                         .children(|_| {});
                     });
                 ui.tooltip(&response, session.path.display());
-                if response.clicked() && !is_active {
+                if response.hovered() {
+                    hover_now = Some(index);
+                }
+                if close_clicked || response.middle_clicked() {
+                    actions.push(BarAction::CloseRepo(index));
+                } else if response.clicked() && !is_active {
                     actions.push(BarAction::ActivateRepo(index));
                 }
             }
@@ -271,6 +296,7 @@ fn render_repo_row(
 
             ui.spacer();
         });
+    view.hover_repo_tab = hover_now;
 }
 
 fn placeholder_worktree(session: &RepoSession) -> Option<WorktreeInfo> {

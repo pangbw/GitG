@@ -18,6 +18,49 @@ pub const GRAPH_LIMIT: usize = 200;
 /// 应用唯一模态遮罩层使用的对话框 key。
 pub const MODAL_DIALOG_KEY: &str = "gitg.modal";
 
+/// 轻量级定期重扫回退的间隔。
+#[cfg_attr(not(test), allow(dead_code))]
+pub const AUTO_RESCAN_INTERVAL: Duration = Duration::from_millis(1500);
+
+/// 当前是否应执行定期轻量重扫。
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn is_auto_rescan_due(
+    now: Instant,
+    last_auto: Option<Instant>,
+    pending: bool,
+    syncing: bool,
+    modal_open: bool,
+) -> bool {
+    if pending || syncing || modal_open {
+        return false;
+    }
+    match last_auto {
+        None => true,
+        Some(last) => now.saturating_duration_since(last) >= AUTO_RESCAN_INTERVAL,
+    }
+}
+
+/// 对拖放到窗口上的路径应执行的操作。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DropAction {
+    Open(PathBuf),
+    Toast(String),
+}
+
+/// 分派拖放的路径：目录作为仓库打开，其他情况显示 toast。
+pub fn drop_paths_to_actions(paths: &[PathBuf]) -> Vec<DropAction> {
+    paths
+        .iter()
+        .map(|path| {
+            if path.is_dir() {
+                DropAction::Open(path.clone())
+            } else {
+                DropAction::Toast(format!("请拖入仓库文件夹：{}", path.display()))
+            }
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastKind {
     Info,
@@ -773,6 +816,8 @@ pub struct ViewState {
     pub pull_strategy: PullStrategy,
     pub modal: Option<Modal>,
     pub badge_menu: Option<BadgeMenuState>,
+    /// 上一帧指针悬停的仓库标签页。
+    pub hover_repo_tab: Option<usize>,
 }
 
 impl Default for ViewState {
@@ -794,6 +839,7 @@ impl Default for ViewState {
             pull_strategy: PullStrategy::Merge,
             modal: None,
             badge_menu: None,
+            hover_repo_tab: None,
         }
     }
 }
@@ -802,6 +848,9 @@ pub struct GitGApp {
     pub repos: Vec<RepoSession>,
     pub active: usize,
     pub view: ViewState,
+    pub recent: Vec<PathBuf>,
+    pub recent_path: Option<PathBuf>,
+    pub last_focused: Option<bool>,
 }
 
 impl Default for GitGApp {
@@ -810,6 +859,9 @@ impl Default for GitGApp {
             repos: Vec::new(),
             active: 0,
             view: ViewState::default(),
+            recent: Vec::new(),
+            recent_path: None,
+            last_focused: None,
         }
     }
 }
@@ -817,7 +869,10 @@ impl Default for GitGApp {
 impl GitGApp {
     /// 打开作为第一个 CLI 参数传入的仓库（如果有）。
     pub fn from_args() -> Self {
+        let recent_path = crate::recent::recent_file_path();
         let mut app = Self::default();
+        app.recent = crate::recent::load_recent(&recent_path);
+        app.recent_path = Some(recent_path);
         if let Some(argument) = std::env::args().nth(1) {
             let path = PathBuf::from(argument);
             if let Err(err) = app.open_repo(&path) {
@@ -887,14 +942,92 @@ impl GitGApp {
         let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         if let Some(index) = self.repos.iter().position(|session| session.path == canonical) {
             self.activate_repo(index);
+            self.remember_recent(&canonical);
             return Ok(index);
         }
         let session = Self::open_session(path)?;
+        let session_path = session.path.clone();
         self.repos.push(session);
         let index = self.repos.len() - 1;
         self.active = index;
         self.view.badge_menu = None;
+        self.remember_recent(&session_path);
         Ok(index)
+    }
+
+    fn remember_recent(&mut self, path: &Path) {
+        crate::recent::push_recent(&mut self.recent, path);
+        if let Some(file) = &self.recent_path {
+            let _ = crate::recent::save_recent(file, &self.recent);
+        }
+    }
+
+    /// 从最近列表中移除路径（并持久化该变更）。
+    pub fn remove_recent(&mut self, path: &Path) {
+        if crate::recent::remove_recent(&mut self.recent, path) {
+            if let Some(file) = &self.recent_path {
+                let _ = crate::recent::save_recent(file, &self.recent);
+            }
+        }
+    }
+
+    /// 关闭位于 `index` 的仓库会话，并关闭其 worker。
+    pub fn close_repo(&mut self, index: usize) {
+        if index >= self.repos.len() {
+            return;
+        }
+        let was_active = index == self.active;
+        let session = self.repos.remove(index);
+        session.handle.shutdown();
+        self.view.badge_menu = None;
+        self.view.hover_repo_tab = None;
+        if self.repos.is_empty() {
+            self.active = 0;
+            return;
+        }
+        if index < self.active {
+            self.active -= 1;
+        } else if was_active {
+            self.active = self.active.min(self.repos.len() - 1);
+            if let Some(session) = self.repos.get_mut(self.active) {
+                if !session.worker_dead && session.pending_meta.is_none() && !session.syncing {
+                    session.request_snapshot();
+                    session.request_meta();
+                }
+            }
+        }
+    }
+
+    fn handle_dropped_files(&mut self, ui: &mut Ui<'_>) {
+        let dropped = ui.dropped_files().to_vec();
+        for action in drop_paths_to_actions(&dropped) {
+            match action {
+                DropAction::Open(path) => {
+                    if self.open_repo(&path).is_err() {
+                        self.view.toast =
+                            Some(Toast::error(format!("不是 Git 仓库：{}", path.display())));
+                    }
+                }
+                DropAction::Toast(message) => {
+                    self.view.toast = Some(Toast::error(message));
+                }
+            }
+        }
+    }
+
+    /// 窗口重新获得焦点时重扫每个已打开仓库。
+    fn rescan_on_focus(&mut self) {
+        for session in &mut self.repos {
+            if session.worker_dead
+                || session.syncing
+                || session.active_job.is_some()
+                || session.pending_meta.is_some()
+            {
+                continue;
+            }
+            session.handle.snapshot();
+            session.request_meta();
+        }
     }
 
     /// 切换活动仓库，刷新其 snapshot 和 meta。
@@ -925,7 +1058,7 @@ impl GitGApp {
 
     /// 通过与提交按钮相同的路径发送提交请求。
     pub fn submit_commit(&mut self) -> bool {
-        let Self { repos, active, view } = self;
+        let Self { repos, active, view, .. } = self;
         let Some(session) = repos.get(*active) else {
             return false;
         };
@@ -976,7 +1109,7 @@ impl GitGApp {
     }
 
     fn process_events(&mut self) {
-        let Self { repos, active, view } = self;
+        let Self { repos, active, view, .. } = self;
         let active_index = *active;
 
         for (index, session) in repos.iter_mut().enumerate() {
@@ -1256,7 +1389,7 @@ impl GitGApp {
     }
 
     fn sync_drawer_requests(&mut self) {
-        let Self { repos, active, view } = self;
+        let Self { repos, active, view, .. } = self;
         let Some(session) = repos.get_mut(*active) else {
             return;
         };
@@ -1424,6 +1557,14 @@ impl GitGApp {
 impl App for GitGApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         self.process_events();
+        self.handle_dropped_files(ui);
+
+        let focused = ui.window_focused();
+        let regained_focus = self.last_focused == Some(false) && focused;
+        self.last_focused = Some(focused);
+        if regained_focus {
+            self.rescan_on_focus();
+        }
 
         let waker = ui.waker();
         for session in &self.repos {
@@ -1937,6 +2078,7 @@ mod tests {
             pull_strategy: PullStrategy::Merge,
             modal: None,
             badge_menu: None,
+            hover_repo_tab: None,
         };
         repair_view_rows(&mut view, &rows);
         assert!(view.selected.is_none());
@@ -3472,4 +3614,139 @@ mod tests {
             session.handle.shutdown();
         }
     }
+    #[test]
+    fn is_auto_rescan_due_covers_all_branches() {
+        let last = Instant::now();
+        let later = last + AUTO_RESCAN_INTERVAL + Duration::from_millis(1);
+        let earlier = last + Duration::from_millis(500);
+
+        assert!(is_auto_rescan_due(later, None, false, false, false));
+        assert!(is_auto_rescan_due(later, Some(last), false, false, false));
+        assert!(!is_auto_rescan_due(earlier, Some(last), false, false, false));
+        assert!(!is_auto_rescan_due(later, Some(last), true, false, false));
+        assert!(!is_auto_rescan_due(later, Some(last), false, true, false));
+        assert!(!is_auto_rescan_due(later, Some(last), false, false, true));
+        assert!(!is_auto_rescan_due(later, None, true, true, true));
+    }
+
+    #[test]
+    fn drop_paths_to_actions_opens_dirs_and_toasts_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("note.txt");
+        std::fs::write(&file, "hello").unwrap();
+        let missing = dir.path().join("missing");
+        let paths = vec![
+            dir.path().to_path_buf(),
+            file.clone(),
+            missing.clone(),
+        ];
+        let actions = drop_paths_to_actions(&paths);
+        assert_eq!(actions.len(), 3);
+        assert_eq!(actions[0], DropAction::Open(dir.path().to_path_buf()));
+        match &actions[1] {
+            DropAction::Toast(message) => assert!(message.contains("文件夹")),
+            other => panic!("expected toast for file, got {other:?}"),
+        }
+        match &actions[2] {
+            DropAction::Toast(message) => assert!(message.contains("文件夹")),
+            other => panic!("expected toast for missing path, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn open_repo_records_recent_only_on_success() {
+        let dir = crate::git::test_support::repo_with_changes();
+        let config = tempfile::tempdir().unwrap();
+        let recent_file = config.path().join("gitg").join("recent.txt");
+        let mut app = GitGApp::default();
+        app.recent_path = Some(recent_file.clone());
+
+        app.open_repo(dir.path()).unwrap();
+        let canonical = dir.path().canonicalize().unwrap();
+        assert_eq!(app.recent, vec![canonical.clone()]);
+        assert_eq!(crate::recent::load_recent(&recent_file), vec![canonical.clone()]);
+
+        let not_repo = tempfile::tempdir().unwrap();
+        assert!(app.open_repo(not_repo.path()).is_err());
+        assert_eq!(app.recent, vec![canonical.clone()]);
+        assert_eq!(
+            crate::recent::load_recent(&recent_file),
+            vec![canonical.clone()]
+        );
+
+        app.remove_recent(&canonical);
+        assert!(app.recent.is_empty());
+        assert!(crate::recent::load_recent(&recent_file).is_empty());
+        for session in &app.repos {
+            session.handle.shutdown();
+        }
+    }
+
+    #[test]
+    fn close_repo_shuts_down_and_returns_to_empty_state() {
+        let dir_a = crate::git::test_support::repo_with_changes();
+        let dir_b = crate::git::test_support::repo_with_unstaged_change();
+        let mut app = GitGApp::default();
+        app.open_repo(dir_a.path()).unwrap();
+        app.open_repo(dir_b.path()).unwrap();
+        assert_eq!(app.repos.len(), 2);
+        assert_eq!(app.active, 1);
+
+        app.close_repo(1);
+        assert_eq!(app.repos.len(), 1);
+        assert_eq!(app.active, 0);
+
+        app.close_repo(0);
+        assert!(app.repos.is_empty());
+        assert_eq!(app.active, 0);
+
+        let mut target = test_target();
+        let mut ctx = Context::new(Theme::dark());
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.has_repo());
+    }
+
+    #[test]
+    fn offscreen_empty_state_with_recent_list_renders() {
+        let mut app = GitGApp::default();
+        app.recent = vec![
+            PathBuf::from("/tmp/gitg-recent-one"),
+            PathBuf::from("/tmp/gitg-recent-two"),
+        ];
+        let mut target = test_target();
+        let mut ctx = Context::new(Theme::dark());
+        for _ in 0..3 {
+            ctx.frame(&mut target, &mut app);
+        }
+        assert!(app.repos.is_empty());
+        assert_eq!(app.recent.len(), 2);
+    }
+
+    #[test]
+    fn offscreen_dropped_file_toasts_and_dropped_repo_opens() {
+        let repo = crate::git::test_support::repo_with_changes();
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("dropped.txt");
+        std::fs::write(&file, "x").unwrap();
+        let mut app = GitGApp::default();
+        let mut target = test_target();
+        let mut ctx = Context::new(Theme::dark());
+
+        ctx.input.dropped.push(file);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.repos.is_empty());
+        let toast = app.view.toast.as_ref().expect("file drop toast");
+        assert_eq!(toast.kind, ToastKind::Error);
+        assert!(toast.message.contains("文件夹"));
+
+        ctx.input.dropped.push(repo.path().to_path_buf());
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.repos.len(), 1);
+        ctx.frame(&mut target, &mut app);
+        for session in &app.repos {
+            session.handle.shutdown();
+        }
+    }
+
 }
