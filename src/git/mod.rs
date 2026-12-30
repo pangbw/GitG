@@ -8,6 +8,7 @@
 pub mod engine;
 pub mod git2_engine;
 pub mod types;
+pub mod worker;
 
 #[allow(unused_imports)]
 pub use engine::{GitEngine, GitError, GitErrorKind};
@@ -15,3 +16,7 @@ pub use engine::{GitEngine, GitError, GitErrorKind};
 pub use git2_engine::Git2Engine;
 #[allow(unused_imports)]
 pub use types::*;
+#[allow(unused_imports)]
+pub use worker::{
+    spawn_repo_worker, EventRx, OpKind, OpOutcome, RepoEvent, RepoHandle,
+};
