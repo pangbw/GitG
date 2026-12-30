@@ -19,7 +19,7 @@ fn modal_content(modal: &Modal) -> ModalContent {
     match modal {
         Modal::FirstPush { branch, remote } => ModalContent {
             title: "首次推送".to_string(),
-            lines: vec![format!("首次推送：设置上游 {remote}/{branch} ？")],
+            lines: vec![format!("设置上游 {remote}/{branch}？")],
             confirm: "推送并设置上游",
             danger: false,
             show_cancel: true,

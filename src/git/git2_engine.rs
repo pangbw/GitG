@@ -2255,7 +2255,62 @@ fn split_commit_message(message: &str) -> (String, String) {
     (subject, body)
 }
 
+/// 把 libgit2 / OpenSSL 的网络与认证错误翻译成可读的中文提示；非网络类错误返回 None。
+fn readable_network_error(err: &git2::Error) -> Option<GitError> {
+    let msg = err.message();
+    let lower = msg.to_ascii_lowercase();
+    let is_net = matches!(
+        err.class(),
+        ErrorClass::Net | ErrorClass::Ssl | ErrorClass::Http | ErrorClass::Ssh
+    ) || err.code() == ErrorCode::Auth;
+    if !is_net {
+        return None;
+    }
+    let kind = if lower.contains("404")
+        || (err.class() == ErrorClass::Http && lower.contains("not found"))
+    {
+        GitErrorKind::Auth
+    } else if lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("authentication")
+        || lower.contains("unauthorized")
+        || err.code() == ErrorCode::Auth
+    {
+        GitErrorKind::Auth
+    } else {
+        GitErrorKind::Network
+    };
+    let message = if lower.contains("404") {
+        "认证失败或仓库不存在（HTTP 404）：请检查仓库地址、访问令牌或 credential helper".to_string()
+    } else if kind == GitErrorKind::Auth {
+        "认证失败：请检查令牌、credential helper 或 ssh-agent".to_string()
+    } else if lower.contains("ssl") || lower.contains("tls") || lower.contains("certificate") || lower.contains("eof") {
+        "与远端的安全连接中断（TLS/SSL）：请检查网络、代理或证书设置后重试".to_string()
+    } else if lower.contains("resolve") || lower.contains("hostname") {
+        "无法解析远端主机名：请检查网络与仓库地址".to_string()
+    } else if lower.contains("connection refused")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("connection reset")
+        || lower.contains("failed to connect")
+    {
+        "无法连接到远端服务器：请检查网络后重试".to_string()
+    } else if lower.contains("http status code") {
+        "远端返回了异常 HTTP 状态：请检查仓库地址与访问权限后重试".to_string()
+    } else {
+        let raw: String = msg.chars().take(120).collect();
+        format!("网络操作失败：请检查网络与远端配置后重试（{raw}）")
+    };
+    Some(GitError {
+        kind,
+        user_message: message,
+    })
+}
+
 fn git_error(err: git2::Error) -> GitError {
+    if let Some(readable) = readable_network_error(&err) {
+        return readable;
+    }
     let kind = match err.code() {
         ErrorCode::NotFound => GitErrorKind::NotFound,
         ErrorCode::Auth => GitErrorKind::Auth,
@@ -2319,17 +2374,8 @@ fn signature_error(err: git2::Error) -> GitError {
 }
 
 fn remote_git_error(err: git2::Error) -> GitError {
-    if err.code() == ErrorCode::Auth {
-        GitError {
-            kind: GitErrorKind::Auth,
-            user_message: format!(
-                "认证失败：请检查 credential helper、令牌或 ssh-agent（{}）",
-                err.message()
-            ),
-        }
-    } else {
-        git_error(err)
-    }
+    // 网络与认证类错误统一走可读映射；其它错误照旧。
+    git_error(err)
 }
 
 fn rebase_git_error(err: git2::Error) -> GitError {
@@ -3288,6 +3334,39 @@ mod tests {
                 oid: feature_commit.to_string()
             }
         );
+    }
+
+    #[test]
+    fn network_errors_are_mapped_to_readable_chinese() {
+        use git2::{ErrorClass, ErrorCode};
+        // HTTP 404 -> 认证类可读提示。
+        let e404 = git2::Error::new(
+            ErrorCode::NotFound,
+            ErrorClass::Http,
+            "unexpected http status code: 404",
+        );
+        let mapped = git_error(e404);
+        assert_eq!(mapped.kind, GitErrorKind::Auth);
+        assert!(mapped.user_message.contains("404") && mapped.user_message.contains("认证失败"));
+        // TLS/SSL 中断 -> 网络类可读提示。
+        let essl = git2::Error::new(
+            ErrorCode::Certificate,
+            ErrorClass::Ssl,
+            "SSL error: error:0A000126:SSL routines::unexpected eof while reading",
+        );
+        let mapped = git_error(essl);
+        assert_eq!(mapped.kind, GitErrorKind::Network);
+        assert!(mapped.user_message.contains("TLS/SSL"));
+        // 401 认证失败 -> 认证类。
+        let e401 = git2::Error::new(ErrorCode::Auth, ErrorClass::Http, "unexpected http status code: 401");
+        let mapped = git_error(e401);
+        assert_eq!(mapped.kind, GitErrorKind::Auth);
+        assert!(mapped.user_message.contains("认证失败"));
+        // 连接被拒 -> 网络类。
+        let econn = git2::Error::new(ErrorCode::GenericError, ErrorClass::Net, "connection refused");
+        let mapped = git_error(econn);
+        assert_eq!(mapped.kind, GitErrorKind::Network);
+        assert!(mapped.user_message.contains("无法连接到远端服务器"));
     }
 
     #[test]
