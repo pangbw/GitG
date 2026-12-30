@@ -72,7 +72,7 @@ fn render_pill(ui: &mut Ui<'_>, text: &str, foreground: Color, background: Color
 pub fn render(ui: &mut Ui<'_>, session: &RepoSession, view: &mut ViewState) {
     let theme = ui.theme();
     let (_, window_height) = ui.window_size();
-    let main_height = (window_height - 39.0).max(0.0);
+    let main_height = (window_height - super::bar_b::BAR_B_TOTAL_HEIGHT).max(0.0);
     let max_height = (main_height - DRAWER_BOTTOM_RESERVE).max(DRAWER_MIN_HEIGHT);
     let clamped_height = view
         .drawer_height

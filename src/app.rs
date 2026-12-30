@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 use cpui::{App, Key, Shortcut, Ui};
 
 use crate::git::types::{
-    CommitDetail, DiffArea, EntryKind, FileDiff, GraphRow, HeadState, Job, JobState, Snapshot,
+    CommitDetail, DiffArea, EntryKind, FileDiff, GraphRow, HeadState, Job, JobState, PullStrategy,
+    PushOptions, PushOutcome, RepoMeta, RepoOpState, Snapshot, SyncOp,
 };
 use crate::git::worker::{EventRx, OpKind, OpOutcome, RepoEvent, RepoHandle};
 
@@ -66,6 +67,71 @@ pub enum DiffKey {
     Change { section: ListSection, path: PathBuf },
 }
 
+/// 活跃索引信号保持有效的时长。
+pub const INDEX_ACTIVE_WINDOW: Duration = Duration::from_millis(400);
+/// 「index 完成」对勾保持高亮的时长。
+pub const INDEX_DONE_WINDOW: Duration = Duration::from_millis(1500);
+/// 索引 spinner 至少保持可见的时长。
+pub const INDEX_MIN_SPIN: Duration = Duration::from_millis(800);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexIndicatorState {
+    Idle,
+    Indexing,
+    Done,
+}
+
+/// 由时间戳推导出的 index 指示器视觉状态。
+pub fn index_indicator_state(
+    now: Instant,
+    active_until: Option<Instant>,
+    min_spin_until: Option<Instant>,
+    last_done_at: Option<Instant>,
+) -> IndexIndicatorState {
+    let active = active_until
+        .is_some_and(|at| now.saturating_duration_since(at) < INDEX_ACTIVE_WINDOW);
+    let spinning = min_spin_until.is_some_and(|until| now < until);
+    if active || spinning {
+        return IndexIndicatorState::Indexing;
+    }
+    if last_done_at
+        .is_some_and(|at| now.saturating_duration_since(at) < INDEX_DONE_WINDOW)
+    {
+        return IndexIndicatorState::Done;
+    }
+    IndexIndicatorState::Idle
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct IndexIndicator {
+    /// 最近一次观察到索引活动的时间。
+    pub active_until: Option<Instant>,
+    /// spinner 必须保持可见直到此时刻。
+    pub min_spin_until: Option<Instant>,
+    /// 最近一次索引/snapshot 请求完成的时间。
+    pub last_done_at: Option<Instant>,
+    /// 来自同步进度事件的可选进度百分比。
+    pub percent: Option<u8>,
+}
+
+impl IndexIndicator {
+    pub fn mark_active(&mut self, now: Instant) {
+        let was_active = self
+            .active_until
+            .is_some_and(|at| now.saturating_duration_since(at) < INDEX_ACTIVE_WINDOW);
+        self.active_until = Some(now);
+        if !was_active {
+            self.min_spin_until = Some(now + INDEX_MIN_SPIN);
+        }
+    }
+
+    pub fn mark_done(&mut self, now: Instant) {
+        self.active_until = None;
+        self.last_done_at = Some(now);
+        self.percent = None;
+    }
+}
+
 /// 一个已打开仓库及其 worker 连接。
 pub struct RepoSession {
     pub path: PathBuf,
@@ -82,6 +148,51 @@ pub struct RepoSession {
     pub drawer_diff_key: Option<DiffKey>,
     pub active_job: Option<Job>,
     pub worker_dead: bool,
+    pub meta: Option<RepoMeta>,
+    pub pending_meta: Option<u64>,
+    pub graph_has_more: bool,
+    pub graph_total: Option<u32>,
+    pub index_indicator: IndexIndicator,
+    pub syncing: bool,
+    /// 当前正在执行的同步操作，用于放置 spinner。
+    pub syncing_op: Option<SyncOp>,
+}
+
+impl RepoSession {
+    /// 请求新的 snapshot 并将 index 指示器标记为活跃。
+    pub fn request_snapshot(&mut self) {
+        self.handle.snapshot();
+        self.index_indicator.mark_active(Instant::now());
+        self.index_indicator.percent = None;
+    }
+
+    pub fn request_meta(&mut self) {
+        self.pending_meta = Some(self.handle.meta());
+    }
+
+    pub fn start_fetch(&mut self) {
+        self.syncing = true;
+        self.syncing_op = Some(SyncOp::Fetch);
+        self.index_indicator.percent = None;
+        self.handle.fetch();
+    }
+
+    pub fn start_pull(&mut self, strategy: PullStrategy) {
+        self.syncing = true;
+        self.syncing_op = Some(SyncOp::Pull);
+        self.index_indicator.percent = None;
+        self.handle.pull(strategy);
+    }
+
+    pub fn start_push(&mut self) {
+        self.syncing = true;
+        self.syncing_op = Some(SyncOp::Push);
+        self.index_indicator.percent = None;
+        self.handle.push(PushOptions {
+            force_with_lease: false,
+            set_upstream: false,
+        });
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -149,6 +260,8 @@ pub struct ViewState {
     pub drawer_collapsed: bool,
     pub diff_mode: DiffMode,
     pub commit_file: Option<PathBuf>,
+    pub pull_menu_open: bool,
+    pub pull_strategy: PullStrategy,
 }
 
 impl Default for ViewState {
@@ -166,19 +279,23 @@ impl Default for ViewState {
             drawer_collapsed: false,
             diff_mode: DiffMode::Unified,
             commit_file: None,
+            pull_menu_open: false,
+            pull_strategy: PullStrategy::Merge,
         }
     }
 }
 
 pub struct GitGApp {
-    pub repo: Option<RepoSession>,
+    pub repos: Vec<RepoSession>,
+    pub active: usize,
     pub view: ViewState,
 }
 
 impl Default for GitGApp {
     fn default() -> Self {
         Self {
-            repo: None,
+            repos: Vec::new(),
+            active: 0,
             view: ViewState::default(),
         }
     }
@@ -190,15 +307,26 @@ impl GitGApp {
         let mut app = Self::default();
         if let Some(argument) = std::env::args().nth(1) {
             let path = PathBuf::from(argument);
-            match Self::open_session(&path) {
-                Ok(session) => app.repo = Some(session),
-                Err(err) => app.view.toast = Some(Toast::error(err.user_message)),
+            if let Err(err) = app.open_repo(&path) {
+                app.view.toast = Some(Toast::error(err.user_message));
             }
         }
         app
     }
 
-    /// 打开仓库并启动其 worker，同时请求首份快照。
+    pub fn current(&self) -> Option<&RepoSession> {
+        self.repos.get(self.active)
+    }
+
+    pub fn current_mut(&mut self) -> Option<&mut RepoSession> {
+        self.repos.get_mut(self.active)
+    }
+
+    pub fn has_repo(&self) -> bool {
+        self.current().is_some()
+    }
+
+    /// 打开仓库并启动其 worker，请求 snapshot、图数据与 meta。
     pub fn open_session(path: &Path) -> Result<RepoSession, crate::git::GitError> {
         let (handle, events) = crate::git::open_repo_worker(path)?;
         let canonical = path
@@ -209,7 +337,7 @@ impl GitGApp {
             .and_then(|name| name.to_str())
             .unwrap_or("repository")
             .to_string();
-        let session = RepoSession {
+        let mut session = RepoSession {
             path: canonical,
             name,
             handle,
@@ -224,10 +352,52 @@ impl GitGApp {
             drawer_diff_key: None,
             active_job: None,
             worker_dead: false,
+            meta: None,
+            pending_meta: None,
+            graph_has_more: false,
+            graph_total: None,
+            index_indicator: IndexIndicator::default(),
+            syncing: false,
+            syncing_op: None,
         };
-        session.handle.snapshot();
+        session.request_snapshot();
         session.handle.graph(GRAPH_LIMIT, 0);
+        session.request_meta();
         Ok(session)
+    }
+
+    /// 在新会话或现有会话中打开 `path` 并将其设为活动。
+    pub fn open_repo(&mut self, path: &Path) -> Result<usize, crate::git::GitError> {
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        if let Some(index) = self.repos.iter().position(|session| session.path == canonical) {
+            self.activate_repo(index);
+            return Ok(index);
+        }
+        let session = Self::open_session(path)?;
+        self.repos.push(session);
+        let index = self.repos.len() - 1;
+        self.active = index;
+        Ok(index)
+    }
+
+    /// 切换活动仓库，刷新其 snapshot 和 meta。
+    pub fn activate_repo(&mut self, index: usize) {
+        if index >= self.repos.len() || index == self.active {
+            return;
+        }
+        self.active = index;
+        let Some(session) = self.repos.get_mut(index) else {
+            return;
+        };
+        if session.worker_dead {
+            return;
+        }
+        session.request_snapshot();
+        session.request_meta();
+        if session.graph.is_empty() {
+            session.graph_loading = true;
+            session.handle.graph(GRAPH_LIMIT, 0);
+        }
     }
 
     /// UI-05 门控：提交文本域拥有键盘焦点时为 true。
@@ -237,8 +407,8 @@ impl GitGApp {
 
     /// 通过与提交按钮相同的路径发送提交请求。
     pub fn submit_commit(&mut self) -> bool {
-        let Self { repo, view } = self;
-        let Some(session) = repo.as_ref() else {
+        let Self { repos, active, view } = self;
+        let Some(session) = repos.get(*active) else {
             return false;
         };
         if session.worker_dead {
@@ -251,178 +421,239 @@ impl GitGApp {
     }
 
     fn process_events(&mut self) {
-        let Self { repo, view } = self;
-        let Some(session) = repo.as_mut() else {
-            return;
-        };
+        let Self { repos, active, view } = self;
+        let active_index = *active;
 
-        loop {
-            let Some(event) = session.events.try_recv() else {
-                break;
-            };
-            match event {
-                RepoEvent::Snapshot { snapshot, .. } => {
-                    let old_head = session.snapshot.as_ref().map(|old| old.head.clone());
-                    let head_changed = old_head
-                        .as_ref()
-                        .is_some_and(|head| head != &snapshot.head);
-                    let head_state = snapshot.head.clone();
-                    session.snapshot = Some(snapshot);
-                    let rows = session
-                        .snapshot
-                        .as_ref()
-                        .map(flatten_rows)
-                        .unwrap_or_default();
-                    repair_view_rows(view, &rows);
-                    repair_current_object(view, &rows);
-                    if view.current_object.is_none() {
-                        if let HeadState::Normal { oid, .. } = &head_state {
-                            view.current_object = Some(CurrentObject::Commit {
-                                oid: oid.clone(),
-                            });
-                        }
-                    }
-                    if head_changed {
-                        session.graph_loading = true;
-                        session.handle.graph(GRAPH_LIMIT, 0);
-                    }
-                }
-                RepoEvent::Graph { page, .. } => {
-                    session.graph = match page {
-                        Ok(page) => page.commits,
-                        Err(_) => Vec::new(),
-                    };
-                    session.graph_loading = false;
-                    repair_selected_commit(view, &session.graph);
-                    let commit_missing = matches!(
-                        &view.current_object,
-                        Some(CurrentObject::Commit { oid })
-                            if !session.graph.iter().any(|row| row.hash == *oid)
-                    );
-                    if commit_missing {
-                        view.current_object = view
-                            .selected_commit
-                            .clone()
-                            .map(|oid| CurrentObject::Commit { oid });
-                    }
-                    if view.current_object.is_none() {
-                        if let Some(oid) = &view.selected_commit {
-                            view.current_object =
-                                Some(CurrentObject::Commit { oid: oid.clone() });
-                        }
-                    }
-                }
-                RepoEvent::CommitDetail { oid, result, .. } => {
-                    let active = matches!(
-                        &view.current_object,
-                        Some(CurrentObject::Commit { oid: current }) if current == &oid
-                    ) && session.detail_oid.as_deref() == Some(oid.as_str());
-                    if active {
-                        match result {
-                            Ok(detail) => session.detail = Some(detail),
-                            Err(err) => {
-                                session.detail = None;
-                                view.toast = Some(Toast::error(err.user_message));
+        for (index, session) in repos.iter_mut().enumerate() {
+            let is_active = index == active_index;
+            loop {
+                let Some(event) = session.events.try_recv() else {
+                    break;
+                };
+                match event {
+                    RepoEvent::Snapshot { snapshot, .. } => {
+                        let old_head = session.snapshot.as_ref().map(|old| old.head.clone());
+                        let head_changed = old_head
+                            .as_ref()
+                            .is_some_and(|head| head != &snapshot.head);
+                        let head_state = snapshot.head.clone();
+                        session.snapshot = Some(snapshot);
+                        session.index_indicator.mark_done(Instant::now());
+                        if is_active {
+                            let rows = session
+                                .snapshot
+                                .as_ref()
+                                .map(flatten_rows)
+                                .unwrap_or_default();
+                            repair_view_rows(view, &rows);
+                            repair_current_object(view, &rows);
+                            if view.current_object.is_none() {
+                                if let HeadState::Normal { oid, .. } = &head_state {
+                                    view.current_object = Some(CurrentObject::Commit {
+                                        oid: oid.clone(),
+                                    });
+                                }
                             }
                         }
-                    }
-                }
-                RepoEvent::CommitDiff {
-                    oid, path, result, ..
-                } => {
-                    let key = diff_key_for_commit(&oid, &path);
-                    let active = matches!(
-                        &view.current_object,
-                        Some(CurrentObject::Commit { oid: current }) if current == &oid
-                    ) && view.commit_file.as_ref() == Some(&path)
-                        && diff_key_matches(session.drawer_diff_key.as_ref(), &key);
-                    if active {
-                        match result {
-                            Ok(diff) => {
-                                session.drawer_file = Some(path);
-                                session.drawer_diff = Some(diff);
-                            }
-                            Err(err) => {
-                                session.drawer_diff = None;
-                                view.toast = Some(Toast::error(err.user_message));
-                            }
+                        if head_changed {
+                            session.graph_loading = true;
+                            session.handle.graph(GRAPH_LIMIT, 0);
+                            session.request_meta();
                         }
                     }
-                }
-                RepoEvent::Diff {
-                    path, area, result, ..
-                } => {
-                    let section = section_for_diff_area(area);
-                    let key = diff_key_for_change(section, &path);
-                    let active = matches!(
-                        &view.current_object,
-                        Some(CurrentObject::Change { section: current_section, path: current_path })
-                            if *current_section == section && *current_path == path
-                    ) && diff_key_matches(session.drawer_diff_key.as_ref(), &key);
-                    if active {
-                        match result {
-                            Ok(diff) => {
-                                session.drawer_file = Some(path);
-                                session.drawer_diff = Some(diff);
-                            }
-                            Err(err) => {
-                                session.drawer_diff = None;
-                                view.toast = Some(Toast::error(err.user_message));
-                            }
-                        }
-                    }
-                }
-                RepoEvent::Job(job) => {
-                    if job.state == JobState::Finished {
-                        session.active_job = None;
-                    } else {
-                        session.active_job = Some(job);
-                    }
-                }
-                RepoEvent::Error(err) => {
-                    view.toast = Some(Toast::error(err.user_message));
-                }
-                RepoEvent::OpFinished { op, result, .. } => match (op, result) {
-                    (OpKind::Commit, Ok(OpOutcome::Commit { oid })) => {
-                        view.commit_message.clear();
-                        let target = match session.snapshot.as_ref().map(|snapshot| &snapshot.head) {
-                            Some(HeadState::Normal { branch, .. }) => branch.clone(),
-                            Some(HeadState::Detached { .. })
-                            | Some(HeadState::Unborn)
-                            | None => "HEAD".to_string(),
+                    RepoEvent::Graph { page, .. } => {
+                        let (commits, has_more, total) = match page {
+                            Ok(page) => (page.commits, page.has_more, page.total),
+                            Err(_) => (Vec::new(), false, None),
                         };
-                        let short: String = oid.chars().take(7).collect();
-                        view.toast =
-                            Some(Toast::info(format!("已提交 {short} 到 {target}")));
-                    }
-                    (op, Ok(_outcome)) => {
-                        if matches!(op, OpKind::Stage | OpKind::Unstage) {
-                            if let Some(snapshot) = &session.snapshot {
-                                let rows = flatten_rows(snapshot);
-                                if let Some(focus) = view.focus.as_ref() {
-                                    view.selected = space_target_after_stage(&rows, focus);
-                                    view.current_object = current_object_from_selection(view);
+                        session.graph = commits;
+                        session.graph_has_more = has_more;
+                        session.graph_total = total;
+                        session.graph_loading = false;
+                        if is_active {
+                            repair_selected_commit(view, &session.graph);
+                            let commit_missing = matches!(
+                                &view.current_object,
+                                Some(CurrentObject::Commit { oid })
+                                    if !session.graph.iter().any(|row| row.hash == *oid)
+                            );
+                            if commit_missing {
+                                view.current_object = view
+                                    .selected_commit
+                                    .clone()
+                                    .map(|oid| CurrentObject::Commit { oid });
+                            }
+                            if view.current_object.is_none() {
+                                if let Some(oid) = &view.selected_commit {
+                                    view.current_object =
+                                        Some(CurrentObject::Commit { oid: oid.clone() });
                                 }
                             }
                         }
                     }
-                    (_, Err(err)) => {
+                    RepoEvent::Meta { result, .. } => {
+                        session.pending_meta = None;
+                        match result {
+                            Ok(meta) => session.meta = Some(meta),
+                            Err(err) => {
+                                view.toast = Some(Toast::error(err.user_message));
+                            }
+                        }
+                    }
+                    RepoEvent::SyncProgress(progress) => {
+                        session.index_indicator.percent = progress.percent;
+                    }
+                    RepoEvent::CommitDetail { oid, result, .. } => {
+                        let active = is_active
+                            && matches!(
+                                &view.current_object,
+                                Some(CurrentObject::Commit { oid: current }) if current == &oid
+                            )
+                            && session.detail_oid.as_deref() == Some(oid.as_str());
+                        if active {
+                            match result {
+                                Ok(detail) => session.detail = Some(detail),
+                                Err(err) => {
+                                    session.detail = None;
+                                    view.toast = Some(Toast::error(err.user_message));
+                                }
+                            }
+                        }
+                    }
+                    RepoEvent::CommitDiff {
+                        oid, path, result, ..
+                    } => {
+                        let key = diff_key_for_commit(&oid, &path);
+                        let active = is_active
+                            && matches!(
+                                &view.current_object,
+                                Some(CurrentObject::Commit { oid: current }) if current == &oid
+                            )
+                            && view.commit_file.as_ref() == Some(&path)
+                            && diff_key_matches(session.drawer_diff_key.as_ref(), &key);
+                        if active {
+                            match result {
+                                Ok(diff) => {
+                                    session.drawer_file = Some(path);
+                                    session.drawer_diff = Some(diff);
+                                }
+                                Err(err) => {
+                                    session.drawer_diff = None;
+                                    view.toast = Some(Toast::error(err.user_message));
+                                }
+                            }
+                        }
+                    }
+                    RepoEvent::Diff {
+                        path, area, result, ..
+                    } => {
+                        let section = section_for_diff_area(area);
+                        let key = diff_key_for_change(section, &path);
+                        let active = is_active
+                            && matches!(
+                                &view.current_object,
+                                Some(CurrentObject::Change { section: current_section, path: current_path })
+                                    if *current_section == section && *current_path == path
+                            )
+                            && diff_key_matches(session.drawer_diff_key.as_ref(), &key);
+                        if active {
+                            match result {
+                                Ok(diff) => {
+                                    session.drawer_file = Some(path);
+                                    session.drawer_diff = Some(diff);
+                                }
+                                Err(err) => {
+                                    session.drawer_diff = None;
+                                    view.toast = Some(Toast::error(err.user_message));
+                                }
+                            }
+                        }
+                    }
+                    RepoEvent::Job(job) => {
+                        let now = Instant::now();
+                        if job.state == JobState::Finished {
+                            session.active_job = None;
+                            session.syncing = false;
+                            session.syncing_op = None;
+                            session.index_indicator.last_done_at = Some(now);
+                        } else {
+                            session.active_job = Some(job);
+                            session.index_indicator.mark_active(now);
+                        }
+                    }
+                    RepoEvent::Error(err) => {
                         view.toast = Some(Toast::error(err.user_message));
                     }
-                },
-                _ => {}
+                    RepoEvent::OpFinished { op, result, .. } => {
+                        if matches!(op, OpKind::Fetch | OpKind::Pull | OpKind::Push) {
+                            session.syncing = false;
+                            session.syncing_op = None;
+                            session.index_indicator.percent = None;
+                        }
+                        session.request_meta();
+                        match (op, result) {
+                            (OpKind::Commit, Ok(OpOutcome::Commit { oid })) => {
+                                if is_active {
+                                    view.commit_message.clear();
+                                    let target = match session
+                                        .snapshot
+                                        .as_ref()
+                                        .map(|snapshot| &snapshot.head)
+                                    {
+                                        Some(HeadState::Normal { branch, .. }) => {
+                                            branch.clone()
+                                        }
+                                        Some(HeadState::Detached { .. })
+                                        | Some(HeadState::Unborn)
+                                        | None => "HEAD".to_string(),
+                                    };
+                                    let short: String = oid.chars().take(7).collect();
+                                    view.toast = Some(Toast::info(format!(
+                                        "已提交 {short} 到 {target}"
+                                    )));
+                                }
+                            }
+                            (
+                                OpKind::Push,
+                                Ok(OpOutcome::Push(PushOutcome::RejectedNonFastForward {
+                                    ..
+                                })),
+                            ) => {
+                                view.toast = Some(Toast::error("推送被拒（非快进）"));
+                            }
+                            (op, Ok(_outcome)) => {
+                                if is_active
+                                    && matches!(op, OpKind::Stage | OpKind::Unstage)
+                                {
+                                    if let Some(snapshot) = &session.snapshot {
+                                        let rows = flatten_rows(snapshot);
+                                        if let Some(focus) = view.focus.as_ref() {
+                                            view.selected =
+                                                space_target_after_stage(&rows, focus);
+                                            view.current_object =
+                                                current_object_from_selection(view);
+                                        }
+                                    }
+                                }
+                            }
+                            (_, Err(err)) => {
+                                view.toast = Some(Toast::error(err.user_message));
+                            }
+                        }
+                    }
+                }
             }
-        }
 
-        if session.events.is_disconnected() || session.handle.is_closed() {
-            session.worker_dead = true;
-            session.active_job = None;
+            if session.events.is_disconnected() || session.handle.is_closed() {
+                session.worker_dead = true;
+                session.active_job = None;
+            }
         }
     }
 
     fn sync_drawer_requests(&mut self) {
-        let Self { repo, view } = self;
-        let Some(session) = repo.as_mut() else {
+        let Self { repos, active, view } = self;
+        let Some(session) = repos.get_mut(*active) else {
             return;
         };
         if session.worker_dead {
@@ -521,7 +752,7 @@ impl GitGApp {
             return;
         }
 
-        let Some(session) = self.repo.as_ref() else {
+        let Some(session) = self.current() else {
             return;
         };
         let rows = session
@@ -576,8 +807,9 @@ impl App for GitGApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         self.process_events();
 
-        if let Some(session) = &self.repo {
-            let waker = ui.waker();
+        let waker = ui.waker();
+        for session in &self.repos {
+            let waker = waker.clone();
             session.handle.set_event_notifier(move || waker.wake());
         }
 
@@ -613,6 +845,7 @@ fn row_index(rows: &[Row], key: &RowKey) -> Option<usize> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommitBlock {
     Conflict,
+    OpInProgress,
     EmptyMessage,
     NoStaged,
     Clean,
@@ -622,6 +855,7 @@ impl CommitBlock {
     pub fn reason(self) -> &'static str {
         match self {
             CommitBlock::Conflict => "有冲突未解决",
+            CommitBlock::OpInProgress => "正在合并 / 变基中，请用同步条的继续或中止",
             CommitBlock::EmptyMessage => "请输入提交信息",
             CommitBlock::NoStaged => "没有已暂存的改动",
             CommitBlock::Clean => "工作区干净 · 没有可提交的改动",
@@ -638,10 +872,13 @@ pub fn staged_count(snapshot: &Snapshot) -> usize {
         .count()
 }
 
-/// 提交按钮状态机：冲突 > 提交信息 > 已暂存改动。
+/// 提交按钮状态机：conflict > 操作进行中 > 消息/已暂存变更。
 pub fn commit_button_state(snapshot: &Snapshot, message: &str) -> Result<(), CommitBlock> {
     if snapshot.entries.iter().any(|entry| entry.conflict) {
         return Err(CommitBlock::Conflict);
+    }
+    if snapshot.op_state != RepoOpState::None {
+        return Err(CommitBlock::OpInProgress);
     }
     if snapshot.entries.is_empty() {
         return Err(CommitBlock::Clean);
@@ -661,6 +898,7 @@ pub fn commit_status_text(snapshot: &Snapshot, message: &str) -> String {
     match commit_button_state(snapshot, message) {
         Ok(()) => format!("已暂存 {staged} 个文件"),
         Err(CommitBlock::Clean) => CommitBlock::Clean.reason().to_string(),
+        Err(CommitBlock::OpInProgress) => CommitBlock::OpInProgress.reason().to_string(),
         Err(block) => format!("已暂存 {staged} 个文件 · {}", block.reason()),
     }
 }
@@ -672,6 +910,12 @@ pub fn try_submit_commit(view: &mut ViewState, snapshot: &Snapshot, handle: &Rep
     }
     handle.commit(view.commit_message.clone());
     true
+}
+
+/// 记住所选的 pull 策略并关闭 pull 菜单。
+pub fn choose_pull_strategy(view: &mut ViewState, strategy: PullStrategy) {
+    view.pull_strategy = strategy;
+    view.pull_menu_open = false;
 }
 
 pub fn select_commit_object(oid: &str) -> CurrentObject {
@@ -1068,6 +1312,8 @@ mod tests {
             drawer_collapsed: false,
             diff_mode: DiffMode::Unified,
             commit_file: None,
+            pull_menu_open: false,
+            pull_strategy: PullStrategy::Merge,
         };
         repair_view_rows(&mut view, &rows);
         assert!(view.selected.is_none());
@@ -1095,8 +1341,7 @@ mod tests {
         for _ in 0..200 {
             ctx.frame(target, app);
             if app
-                .repo
-                .as_ref()
+                .current()
                 .is_some_and(|session| session.snapshot.is_some())
             {
                 return;
@@ -1109,19 +1354,15 @@ mod tests {
     #[test]
     fn offscreen_renders_changes_sidebar() {
         let dir = crate::git::test_support::repo_with_changes();
-        let session = GitGApp::open_session(dir.path()).unwrap();
-        let mut app = GitGApp {
-            repo: Some(session),
-            view: ViewState::default(),
-        };
+        let mut app = GitGApp::default();
+        app.open_repo(dir.path()).unwrap();
         let mut target = test_target();
         let mut ctx = Context::new(Theme::dark());
 
         settle_snapshot(&mut ctx, &mut target, &mut app);
 
         let snapshot = app
-            .repo
-            .as_ref()
+            .current()
             .and_then(|session| session.snapshot.as_ref())
             .expect("snapshot loaded");
         let rows = flatten_rows(snapshot);
@@ -1141,7 +1382,7 @@ mod tests {
 
         // 额外渲染一帧以确认渲染这些行不会 panic。
         ctx.frame(&mut target, &mut app);
-        if let Some(session) = &app.repo {
+        for session in &app.repos {
             session.handle.shutdown();
         }
     }
@@ -1149,18 +1390,14 @@ mod tests {
     #[test]
     fn offscreen_keyboard_navigation_and_escape() {
         let dir = crate::git::test_support::repo_with_changes();
-        let session = GitGApp::open_session(dir.path()).unwrap();
-        let mut app = GitGApp {
-            repo: Some(session),
-            view: ViewState::default(),
-        };
+        let mut app = GitGApp::default();
+        app.open_repo(dir.path()).unwrap();
         let mut target = test_target();
         let mut ctx = Context::new(Theme::dark());
 
         settle_snapshot(&mut ctx, &mut target, &mut app);
         let snapshot = app
-            .repo
-            .as_ref()
+            .current()
             .and_then(|session| session.snapshot.as_ref())
             .expect("snapshot loaded");
         let rows = flatten_rows(snapshot);
@@ -1184,7 +1421,7 @@ mod tests {
         assert!(app.view.selected.is_none());
         assert_eq!(app.view.focus, Some(rows[1].key()));
 
-        if let Some(session) = &app.repo {
+        for session in &app.repos {
             session.handle.shutdown();
         }
     }
@@ -1197,8 +1434,7 @@ mod tests {
         for _ in 0..200 {
             ctx.frame(target, app);
             let ready = app
-                .repo
-                .as_ref()
+                .current()
                 .and_then(|session| session.snapshot.as_ref())
                 .is_some_and(&mut done);
             if ready {
@@ -1276,18 +1512,14 @@ mod tests {
     #[test]
     fn editing_gate_blocks_list_keys_and_esc_exits_input() {
         let dir = crate::git::test_support::repo_with_changes();
-        let session = GitGApp::open_session(dir.path()).unwrap();
-        let mut app = GitGApp {
-            repo: Some(session),
-            view: ViewState::default(),
-        };
+        let mut app = GitGApp::default();
+        app.open_repo(dir.path()).unwrap();
         let mut target = test_target();
         let mut ctx = Context::new(Theme::dark());
         settle_snapshot(&mut ctx, &mut target, &mut app);
 
         let snapshot = app
-            .repo
-            .as_ref()
+            .current()
             .and_then(|session| session.snapshot.as_ref())
             .expect("snapshot loaded");
         let rows = flatten_rows(snapshot);
@@ -1318,7 +1550,7 @@ mod tests {
         ctx.frame(&mut target, &mut app);
         assert_eq!(app.view.selected, Some(rows[1].key()));
 
-        if let Some(session) = &app.repo {
+        for session in &app.repos {
             session.handle.shutdown();
         }
     }
@@ -1326,11 +1558,8 @@ mod tests {
     #[test]
     fn offscreen_stage_commit_loop_normal_repo() {
         let dir = crate::git::test_support::repo_with_unstaged_change();
-        let session = GitGApp::open_session(dir.path()).unwrap();
-        let mut app = GitGApp {
-            repo: Some(session),
-            view: ViewState::default(),
-        };
+        let mut app = GitGApp::default();
+        app.open_repo(dir.path()).unwrap();
         let mut target = test_target();
         let mut ctx = Context::new(Theme::dark());
 
@@ -1342,8 +1571,7 @@ mod tests {
         });
 
         let path = PathBuf::from("tracked.txt");
-        app.repo
-            .as_ref()
+        app.current()
             .unwrap()
             .handle
             .stage(path.clone());
@@ -1355,7 +1583,7 @@ mod tests {
         });
 
         app.view.commit_message = "test: first".to_string();
-        if let Some(snapshot) = app.repo.as_ref().and_then(|session| session.snapshot.as_ref()) {
+        if let Some(snapshot) = app.current().and_then(|session| session.snapshot.as_ref()) {
             assert_eq!(
                 commit_button_state(snapshot, &app.view.commit_message),
                 Ok(())
@@ -1377,7 +1605,7 @@ mod tests {
             Some("test: first")
         );
 
-        if let Some(session) = &app.repo {
+        for session in &app.repos {
             session.handle.shutdown();
         }
     }
@@ -1385,11 +1613,8 @@ mod tests {
     #[test]
     fn offscreen_stage_commit_loop_unborn_repo() {
         let dir = crate::git::test_support::repo_unborn();
-        let session = GitGApp::open_session(dir.path()).unwrap();
-        let mut app = GitGApp {
-            repo: Some(session),
-            view: ViewState::default(),
-        };
+        let mut app = GitGApp::default();
+        app.open_repo(dir.path()).unwrap();
         let mut target = test_target();
         let mut ctx = Context::new(Theme::dark());
 
@@ -1398,8 +1623,7 @@ mod tests {
         });
 
         let path = PathBuf::from("first.txt");
-        app.repo
-            .as_ref()
+        app.current()
             .unwrap()
             .handle
             .stage(path.clone());
@@ -1412,7 +1636,7 @@ mod tests {
 
         app.view.commit_message = "test: first".to_string();
         // Unborn + staged + message 必须启用，以便进行首次提交。
-        if let Some(snapshot) = app.repo.as_ref().and_then(|session| session.snapshot.as_ref()) {
+        if let Some(snapshot) = app.current().and_then(|session| session.snapshot.as_ref()) {
             assert_eq!(
                 commit_button_state(snapshot, &app.view.commit_message),
                 Ok(())
@@ -1434,7 +1658,7 @@ mod tests {
             Some("test: first")
         );
 
-        if let Some(session) = &app.repo {
+        for session in &app.repos {
             session.handle.shutdown();
         }
     }
@@ -1442,11 +1666,8 @@ mod tests {
     #[test]
     fn offscreen_ctrl_enter_submits_when_ready() {
         let dir = crate::git::test_support::repo_with_unstaged_change();
-        let session = GitGApp::open_session(dir.path()).unwrap();
-        let mut app = GitGApp {
-            repo: Some(session),
-            view: ViewState::default(),
-        };
+        let mut app = GitGApp::default();
+        app.open_repo(dir.path()).unwrap();
         let mut target = test_target();
         let mut ctx = Context::new(Theme::dark());
 
@@ -1456,8 +1677,7 @@ mod tests {
                 .iter()
                 .any(|entry| entry.unstaged.is_some())
         });
-        app.repo
-            .as_ref()
+        app.current()
             .unwrap()
             .handle
             .stage(PathBuf::from("tracked.txt"));
@@ -1480,7 +1700,7 @@ mod tests {
             Some("test: shortcut")
         );
 
-        if let Some(session) = &app.repo {
+        for session in &app.repos {
             session.handle.shutdown();
         }
     }
@@ -1533,8 +1753,7 @@ mod tests {
         for _ in 0..200 {
             ctx.frame(target, app);
             let ready = app
-                .repo
-                .as_ref()
+                .current()
                 .is_some_and(|session| !session.graph_loading && done(session));
             if ready {
                 return;
@@ -1547,11 +1766,8 @@ mod tests {
     #[test]
     fn offscreen_graph_shows_merge_history_and_selects_head() {
         let dir = crate::git::test_support::repo_with_merge_graph();
-        let session = GitGApp::open_session(dir.path()).unwrap();
-        let mut app = GitGApp {
-            repo: Some(session),
-            view: ViewState::default(),
-        };
+        let mut app = GitGApp::default();
+        app.open_repo(dir.path()).unwrap();
         let mut target = test_target();
         let mut ctx = Context::new(Theme::dark());
 
@@ -1559,7 +1775,7 @@ mod tests {
             session.snapshot.is_some() && session.graph.len() == 3
         });
 
-        let session = app.repo.as_ref().unwrap();
+        let session = app.current().unwrap();
         assert_eq!(session.graph.len(), 3);
         let head_hash = session.graph[0].hash.clone();
         assert_eq!(session.graph[0].parents.len(), 2);
@@ -1570,7 +1786,7 @@ mod tests {
         assert_eq!(app.view.selected_commit.as_deref(), Some(head_hash.as_str()));
 
         ctx.frame(&mut target, &mut app);
-        if let Some(session) = &app.repo {
+        for session in &app.repos {
             session.handle.shutdown();
         }
     }
@@ -1578,22 +1794,19 @@ mod tests {
     #[test]
     fn offscreen_graph_unborn_shows_empty_placeholder() {
         let dir = crate::git::test_support::repo_unborn();
-        let session = GitGApp::open_session(dir.path()).unwrap();
-        let mut app = GitGApp {
-            repo: Some(session),
-            view: ViewState::default(),
-        };
+        let mut app = GitGApp::default();
+        app.open_repo(dir.path()).unwrap();
         let mut target = test_target();
         let mut ctx = Context::new(Theme::dark());
 
         wait_for_graph(&mut ctx, &mut target, &mut app, |session| {
             session.snapshot.is_some()
         });
-        assert!(app.repo.as_ref().unwrap().graph.is_empty());
+        assert!(app.current().unwrap().graph.is_empty());
         assert!(app.view.selected_commit.is_none());
 
         ctx.frame(&mut target, &mut app);
-        if let Some(session) = &app.repo {
+        for session in &app.repos {
             session.handle.shutdown();
         }
     }
@@ -1601,27 +1814,24 @@ mod tests {
     #[test]
     fn offscreen_graph_click_selects_second_row() {
         let dir = crate::git::test_support::repo_with_merge_graph();
-        let session = GitGApp::open_session(dir.path()).unwrap();
-        let mut app = GitGApp {
-            repo: Some(session),
-            view: ViewState::default(),
-        };
+        let mut app = GitGApp::default();
+        app.open_repo(dir.path()).unwrap();
         let mut target = test_target();
         let mut ctx = Context::new(Theme::dark());
 
         wait_for_graph(&mut ctx, &mut target, &mut app, |session| {
             session.snapshot.is_some() && session.graph.len() == 3
         });
-        let second_hash = app.repo.as_ref().unwrap().graph[1].hash.clone();
+        let second_hash = app.current().unwrap().graph[1].hash.clone();
         assert_ne!(
-            app.repo.as_ref().unwrap().graph[0].hash,
+            app.current().unwrap().graph[0].hash,
             second_hash
         );
 
-        // 顶栏 38 + 分隔线 = 39；主区从 280 侧边栏 + 1 分隔线 = 281 之后开始。
-        // 表头 34 + 分隔线 = 35；第二行中心 = 39 + 35 + 30 + 15。
+        // Bar B 64 + 分隔条 = 65；main 从 280 sidebar + 1 分隔条 = 281 之后开始。
+        // 表头 34 + 分隔线 = 35；第二行中心 = 65 + 35 + 30 + 15。
         let x = 281.0 + 46.0 + 120.0;
-        let y = 39.0 + 34.0 + 1.0 + 30.0 + 15.0;
+        let y = 65.0 + 34.0 + 1.0 + 30.0 + 15.0;
         ctx.input.pointer = Some((x, y));
         ctx.input.pressed = true;
         ctx.frame(&mut target, &mut app);
@@ -1630,7 +1840,7 @@ mod tests {
         ctx.frame(&mut target, &mut app);
         assert_eq!(app.view.selected_commit.as_deref(), Some(second_hash.as_str()));
 
-        if let Some(session) = &app.repo {
+        for session in &app.repos {
             session.handle.shutdown();
         }
     }
@@ -1741,16 +1951,13 @@ mod tests {
     #[test]
     fn offscreen_drawer_commit_and_change_diff_modes() {
         let dir = crate::git::test_support::repo_with_merge_graph();
-        let session = GitGApp::open_session(dir.path()).unwrap();
-        let mut app = GitGApp {
-            repo: Some(session),
-            view: ViewState::default(),
-        };
+        let mut app = GitGApp::default();
+        app.open_repo(dir.path()).unwrap();
         let mut target = test_target();
         let mut ctx = Context::new(Theme::dark());
 
         wait_for(&mut ctx, &mut target, &mut app, |app| {
-            app.repo.as_ref().is_some_and(|session| {
+            app.current().is_some_and(|session| {
                 session.graph.len() == 3
                     && !session.graph_loading
                     && session.detail.is_some()
@@ -1758,9 +1965,9 @@ mod tests {
             })
         });
 
-        let head_hash = app.repo.as_ref().unwrap().graph[0].hash.clone();
+        let head_hash = app.current().unwrap().graph[0].hash.clone();
         assert_eq!(
-            app.repo.as_ref().unwrap().detail_oid.as_deref(),
+            app.current().unwrap().detail_oid.as_deref(),
             Some(head_hash.as_str())
         );
         assert_eq!(app.view.commit_file, Some(PathBuf::from("b.txt")));
@@ -1773,10 +1980,9 @@ mod tests {
         ctx.frame(&mut target, &mut app);
 
         std::fs::write(dir.path().join("base.txt"), "changed\n").unwrap();
-        app.repo.as_ref().unwrap().handle.snapshot();
+        app.current().unwrap().handle.snapshot();
         wait_for(&mut ctx, &mut target, &mut app, |app| {
-            app.repo
-                .as_ref()
+            app.current()
                 .and_then(|session| session.snapshot.as_ref())
                 .is_some_and(|snapshot| {
                     snapshot.entries.iter().any(|entry| {
@@ -1794,7 +2000,7 @@ mod tests {
             path: PathBuf::from("base.txt"),
         });
         wait_for(&mut ctx, &mut target, &mut app, |app| {
-            app.repo.as_ref().is_some_and(|session| {
+            app.current().is_some_and(|session| {
                 session.drawer_diff_key
                     == Some(DiffKey::Change {
                         section: ListSection::Unstaged,
@@ -1806,7 +2012,237 @@ mod tests {
 
         assert_eq!(app.view.diff_mode, DiffMode::Split);
         ctx.frame(&mut target, &mut app);
-        if let Some(session) = &app.repo {
+        for session in &app.repos {
+            session.handle.shutdown();
+        }
+    }
+
+    #[test]
+    fn index_indicator_state_covers_idle_indexing_and_done() {
+        let base = Instant::now();
+        // 从未索引 -> idle。
+        assert_eq!(
+            index_indicator_state(base, None, None, None),
+            IndexIndicatorState::Idle
+        );
+
+        // 活跃信号在 100ms 前刷新 -> indexing。
+        assert_eq!(
+            index_indicator_state(
+                base + Duration::from_millis(100),
+                Some(base + Duration::from_millis(100)),
+                None,
+                None
+            ),
+            IndexIndicatorState::Indexing
+        );
+
+        // 活跃信号已过期，但最小 spinner 时间仍在持续 -> indexing。
+        assert_eq!(
+            index_indicator_state(
+                base + Duration::from_millis(500),
+                Some(base),
+                Some(base + Duration::from_millis(800)),
+                Some(base)
+            ),
+            IndexIndicatorState::Indexing
+        );
+
+        // 最小 spinner 时间已过且刚刚完成 -> done。
+        assert_eq!(
+            index_indicator_state(
+                base + Duration::from_millis(900),
+                None,
+                Some(base + Duration::from_millis(800)),
+                Some(base + Duration::from_millis(800))
+            ),
+            IndexIndicatorState::Done
+        );
+
+        // done 窗口已过（超过 1.5s）-> idle。
+        assert_eq!(
+            index_indicator_state(
+                base + Duration::from_millis(2_400),
+                None,
+                Some(base + Duration::from_millis(800)),
+                Some(base + Duration::from_millis(800))
+            ),
+            IndexIndicatorState::Idle
+        );
+    }
+
+    #[test]
+    fn index_indicator_mark_active_and_done_keep_min_spin() {
+        let base = Instant::now();
+        let mut indicator = IndexIndicator::default();
+        indicator.mark_active(base);
+        assert_eq!(indicator.active_until, Some(base));
+        assert_eq!(indicator.min_spin_until, Some(base + INDEX_MIN_SPIN));
+        indicator.percent = Some(42);
+        indicator.mark_done(base + Duration::from_millis(50));
+        assert!(indicator.active_until.is_none());
+        assert_eq!(
+            indicator.last_done_at,
+            Some(base + Duration::from_millis(50))
+        );
+        assert!(indicator.percent.is_none());
+        // spinner 保持可见直到最小 spinner 间隔结束。
+        assert_eq!(
+            index_indicator_state(
+                base + Duration::from_millis(300),
+                indicator.active_until,
+                indicator.min_spin_until,
+                indicator.last_done_at
+            ),
+            IndexIndicatorState::Indexing
+        );
+    }
+
+    #[test]
+    fn commit_button_state_blocks_operation_in_progress() {
+        let mut rebasing = Snapshot::new(
+            HeadState::Normal {
+                branch: "main".into(),
+                oid: "abc".into(),
+                ahead: None,
+                behind: None,
+            },
+            vec![status("a.txt", Some(EntryKind::Modified), None, false)],
+        );
+        rebasing.op_state = RepoOpState::Rebasing {
+            source: "feature".into(),
+            target: "main".into(),
+            step: 1,
+            total: Some(2),
+        };
+        assert_eq!(
+            commit_button_state(&rebasing, "msg"),
+            Err(CommitBlock::OpInProgress)
+        );
+        assert_eq!(
+            commit_button_state(&rebasing, ""),
+            Err(CommitBlock::OpInProgress)
+        );
+        assert_eq!(
+            commit_status_text(&rebasing, "msg"),
+            CommitBlock::OpInProgress.reason()
+        );
+
+        // 冲突优先于 op_state。
+        rebasing.entries.push(status("conflict.txt", None, None, true));
+        assert_eq!(
+            commit_button_state(&rebasing, "msg"),
+            Err(CommitBlock::Conflict)
+        );
+    }
+
+    #[test]
+    fn pull_strategy_choice_is_remembered() {
+        let mut view = ViewState::default();
+        assert_eq!(view.pull_strategy, PullStrategy::Merge);
+        view.pull_menu_open = true;
+        choose_pull_strategy(&mut view, PullStrategy::Rebase);
+        assert_eq!(view.pull_strategy, PullStrategy::Rebase);
+        assert!(!view.pull_menu_open);
+        choose_pull_strategy(&mut view, PullStrategy::FfOnly);
+        assert_eq!(view.pull_strategy, PullStrategy::FfOnly);
+    }
+
+    #[test]
+    fn offscreen_open_repo_loads_bar_b_worktrees_meta_and_graph() {
+        let dir = crate::git::test_support::repo_with_merge_graph();
+        let mut app = GitGApp::default();
+        app.open_repo(dir.path()).unwrap();
+        assert_eq!(app.repos.len(), 1);
+        assert_eq!(app.active, 0);
+        let mut target = test_target();
+        let mut ctx = Context::new(Theme::dark());
+
+        wait_for(&mut ctx, &mut target, &mut app, |app| {
+            app.current().is_some_and(|session| {
+                session.snapshot.is_some()
+                    && session.meta.is_some()
+                    && !session.graph_loading
+                    && session.graph.len() == 3
+            })
+        });
+
+        let session = app.current().unwrap();
+        assert!(
+            session
+                .meta
+                .as_ref()
+                .is_some_and(|meta| !meta.worktrees.is_empty())
+        );
+        assert_eq!(session.graph.len(), 3);
+        assert!(!session.graph_has_more);
+        assert_eq!(session.graph_total, Some(3));
+
+        // 额外渲染一帧以确认带 worktree 标签页和图页脚的 Bar B 可以渲染。
+        ctx.frame(&mut target, &mut app);
+        for session in &app.repos {
+            session.handle.shutdown();
+        }
+    }
+
+    #[test]
+    fn offscreen_empty_repos_render_placeholder_without_panicking() {
+        let mut app = GitGApp::default();
+        let mut target = test_target();
+        let mut ctx = Context::new(Theme::dark());
+        for _ in 0..3 {
+            ctx.frame(&mut target, &mut app);
+        }
+        assert!(app.repos.is_empty());
+        assert!(!app.has_repo());
+    }
+
+    #[test]
+    fn offscreen_repo_tabs_switch_and_deduplicate_sessions() {
+        let dir_a = crate::git::test_support::repo_with_merge_graph();
+        let dir_b = crate::git::test_support::repo_with_changes();
+        let mut app = GitGApp::default();
+        app.open_repo(dir_a.path()).unwrap();
+        app.open_repo(dir_b.path()).unwrap();
+        assert_eq!(app.repos.len(), 2);
+        assert_eq!(app.active, 1);
+
+        app.activate_repo(0);
+        assert_eq!(app.active, 0);
+        let index = app.open_repo(dir_b.path()).unwrap();
+        assert_eq!(index, 1);
+        assert_eq!(app.repos.len(), 2);
+        assert_eq!(app.active, 1);
+
+        let mut target = test_target();
+        let mut ctx = Context::new(Theme::dark());
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        for session in &app.repos {
+            session.handle.shutdown();
+        }
+    }
+
+    #[test]
+    fn offscreen_fetch_error_clears_syncing_and_toasts() {
+        let dir = crate::git::test_support::repo_with_unstaged_change();
+        let mut app = GitGApp::default();
+        app.open_repo(dir.path()).unwrap();
+        let mut target = test_target();
+        let mut ctx = Context::new(Theme::dark());
+        settle_snapshot(&mut ctx, &mut target, &mut app);
+
+        app.current_mut().unwrap().start_fetch();
+        assert!(app.current().unwrap().syncing);
+        wait_for(&mut ctx, &mut target, &mut app, |app| {
+            app.current().is_some_and(|session| !session.syncing)
+                && app.view.toast.is_some()
+        });
+        let toast = app.view.toast.as_ref().expect("fetch error toast");
+        assert_eq!(toast.kind, ToastKind::Error);
+        assert!(toast.message.contains("origin"));
+
+        for session in &app.repos {
             session.handle.shutdown();
         }
     }

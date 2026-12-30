@@ -18,8 +18,8 @@ enum RowAction {
 /// 左侧变更侧边栏：冲突、已暂存和未暂存分区。
 pub fn render(ui: &mut Ui<'_>, app: &mut GitGApp) {
     let theme = ui.theme();
-    let GitGApp { repo, view } = app;
-    let Some(session) = repo.as_ref() else {
+    let GitGApp { repos, active, view } = app;
+    let Some(session) = repos.get(*active) else {
         view.commit_input_focused = false;
         ui.column()
             .w(280)

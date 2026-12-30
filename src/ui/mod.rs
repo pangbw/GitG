@@ -1,3 +1,4 @@
+mod bar_b;
 mod diff_view;
 mod drawer;
 mod main_content;
@@ -7,9 +8,10 @@ use cpui::{Style, Ui};
 
 use crate::app::{GitGApp, ToastKind};
 
-/// 渲染窗口外壳：预留顶栏、280px 侧边栏、主区与 toast。
+/// 渲染窗口外壳：Bar B、280px 侧边栏、主区域和 toast。
 pub fn render(ui: &mut Ui<'_>, app: &mut GitGApp) {
     let theme = ui.theme();
+    let has_repo = app.has_repo();
     let toast = app
         .view
         .toast
@@ -18,16 +20,13 @@ pub fn render(ui: &mut Ui<'_>, app: &mut GitGApp) {
 
     ui.stack().fill().children(|ui| {
         ui.column().fill().children(|ui| {
-            // 预留给 T12 的 Bar B。
-            ui.row()
-                .w_fill()
-                .h(38)
-                .bg(theme.surface)
-                .children(|_| {});
+            bar_b::render(ui, app);
             ui.separator();
             ui.row().w_fill().h_fill().children(|ui| {
-                sidebar::render(ui, app);
-                ui.vertical_separator();
+                if has_repo {
+                    sidebar::render(ui, app);
+                    ui.vertical_separator();
+                }
                 main_content::render(ui, app);
             });
         });

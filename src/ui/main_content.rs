@@ -46,18 +46,15 @@ fn short_hash(hash: &str) -> String {
 /// 右侧提交图视图。
 pub fn render(ui: &mut Ui<'_>, app: &mut GitGApp) {
     let theme = ui.theme();
-    let GitGApp { repo, view } = app;
-    let Some(session) = repo.as_ref() else {
+    let GitGApp { repos, active, view } = app;
+    let Some(session) = repos.get(*active) else {
         ui.column()
             .fill()
             .items_center()
             .justify_center()
             .gap(8)
             .children(|ui| {
-                ui.text("打开仓库（T14 实现）").muted();
-                ui.text("可以运行 cargo run -- <路径> 直接打开仓库")
-                    .text_sm()
-                    .muted();
+                ui.text("打开仓库（T14 完善）").text_sm().muted();
             });
         return;
     };
@@ -162,6 +159,22 @@ pub fn render(ui: &mut Ui<'_>, app: &mut GitGApp) {
                     view.selected_commit = Some(hash.clone());
                     view.current_object = Some(select_commit_object(&hash));
                 }
+                let footer = if session.graph_has_more {
+                    format!("已显示最近 {} 条提交", rows.len())
+                } else {
+                    format!(
+                        "共 {} 条",
+                        session.graph_total.unwrap_or(rows.len() as u32)
+                    )
+                };
+                ui.row()
+                    .w_fill()
+                    .h(24.0)
+                    .px(12.0)
+                    .items_center()
+                    .children(|ui| {
+                        ui.text(footer).text_sm().muted();
+                    });
             }
 
             if filter_clicked {
