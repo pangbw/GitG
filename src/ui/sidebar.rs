@@ -1,12 +1,12 @@
 use std::path::Path;
-use std::time::Instant;
 
 use cpui::{Color, IconName, Rect, Style, Theme, Ui};
 
 use crate::app::{
-    flatten_rows, GitGApp, ListSection, Row, RowKey, RowKind, ViewState,
+    commit_button_state, commit_status_text, flatten_rows, try_submit_commit, GitGApp,
+    ListSection, Row, RowKey, RowKind, Toast, ViewState,
 };
-use crate::git::types::EntryKind;
+use crate::git::types::{EntryKind, Snapshot};
 use crate::git::worker::RepoHandle;
 
 enum RowAction {
@@ -20,6 +20,7 @@ pub fn render(ui: &mut Ui<'_>, app: &mut GitGApp) {
     let theme = ui.theme();
     let GitGApp { repo, view } = app;
     let Some(session) = repo.as_ref() else {
+        view.commit_input_focused = false;
         ui.column()
             .w(280)
             .h_fill()
@@ -39,12 +40,12 @@ pub fn render(ui: &mut Ui<'_>, app: &mut GitGApp) {
         return;
     };
 
-    let rows = session
-        .snapshot
+    let snapshot = session.snapshot.clone();
+    let rows = snapshot
         .as_ref()
         .map(flatten_rows)
         .unwrap_or_default();
-    let snapshot_loaded = session.snapshot.is_some();
+    let snapshot_loaded = snapshot.is_some();
     let worker_dead = session.worker_dead;
     let handle = session.handle.clone();
     let repo_root = session.path.clone();
@@ -117,12 +118,63 @@ pub fn render(ui: &mut Ui<'_>, app: &mut GitGApp) {
                     }
                 }
             });
+
+            render_commit_area(ui, view, snapshot.as_ref(), &handle, worker_dead);
         });
 
     if view.hover != hovered_key {
         view.hover = hovered_key;
         ui.request_repaint();
     }
+}
+
+fn render_commit_area(
+    ui: &mut Ui<'_>,
+    view: &mut ViewState,
+    snapshot: Option<&Snapshot>,
+    handle: &RepoHandle,
+    worker_dead: bool,
+) {
+    let theme = ui.theme();
+    ui.separator();
+    ui.column()
+        .w_fill()
+        .p(10)
+        .gap(8)
+        .bg(theme.surface)
+        .children(|ui| {
+            let response = ui
+                .textarea(&mut view.commit_message)
+                .placeholder("提交信息（首行主题，空行后正文）")
+                .multiline(4)
+                .w_fill()
+                .response();
+            view.commit_input_focused = response.focused();
+
+            let (status, enabled) = match snapshot {
+                Some(snapshot) if !worker_dead => {
+                    let state = commit_button_state(snapshot, &view.commit_message);
+                    let status = commit_status_text(snapshot, &view.commit_message);
+                    (status, state.is_ok())
+                }
+                Some(_) => ("仓库连接已断开".to_string(), false),
+                None if worker_dead => ("仓库连接已断开".to_string(), false),
+                None => ("正在读取仓库…".to_string(), false),
+            };
+            ui.text(status).text_sm().muted().truncate().w_fill();
+
+            let clicked = ui
+                .button("提交")
+                .primary()
+                .w_fill()
+                .disabled(!enabled)
+                .clicked();
+            if clicked && enabled {
+                if let Some(snapshot) = snapshot {
+                    let _ = try_submit_commit(view, snapshot, handle);
+                }
+            }
+        });
 }
 
 fn section_title(section: ListSection) -> &'static str {
@@ -286,7 +338,7 @@ fn render_row(
             RowAction::Open(path) => {
                 let full_path = repo_root.join(&path);
                 if let Err(message) = open_in_system(&full_path) {
-                    view.toast = Some((message, Instant::now()));
+                    view.toast = Some(Toast::error(message));
                 }
             }
         }

@@ -3,7 +3,7 @@ mod sidebar;
 
 use cpui::{Style, Ui};
 
-use crate::app::GitGApp;
+use crate::app::{GitGApp, ToastKind};
 
 /// 渲染窗口外壳：预留顶栏、280px 侧边栏、主区与 toast。
 pub fn render(ui: &mut Ui<'_>, app: &mut GitGApp) {
@@ -12,7 +12,7 @@ pub fn render(ui: &mut Ui<'_>, app: &mut GitGApp) {
         .view
         .toast
         .as_ref()
-        .map(|(message, _)| message.clone());
+        .map(|toast| (toast.message.clone(), toast.kind));
 
     ui.stack().fill().children(|ui| {
         ui.column().fill().children(|ui| {
@@ -30,7 +30,11 @@ pub fn render(ui: &mut Ui<'_>, app: &mut GitGApp) {
             });
         });
 
-        if let Some(message) = toast {
+        if let Some((message, kind)) = toast {
+            let (background, foreground) = match kind {
+                ToastKind::Info => (theme.tooltip, theme.tooltip_foreground),
+                ToastKind::Error => (theme.danger, theme.danger_foreground),
+            };
             ui.container(
                 Style::row()
                     .absolute()
@@ -39,13 +43,11 @@ pub fn render(ui: &mut Ui<'_>, app: &mut GitGApp) {
                     .max_w(420)
                     .p(10)
                     .rounded(theme.radius)
-                    .bg(theme.tooltip)
+                    .bg(background)
                     .shadow(12, 2, theme.shadow),
             )
             .children(|ui| {
-                ui.text(message)
-                    .text_sm()
-                    .text_color(theme.tooltip_foreground);
+                ui.text(message).text_sm().text_color(foreground);
             });
         }
     });

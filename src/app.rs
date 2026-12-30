@@ -3,11 +3,42 @@ use std::time::{Duration, Instant};
 
 use cpui::{App, Key, Shortcut, Ui};
 
-use crate::git::types::{EntryKind, Job, JobState, Snapshot};
-use crate::git::worker::{EventRx, OpKind, RepoEvent, RepoHandle};
+use crate::git::types::{EntryKind, HeadState, Job, JobState, Snapshot};
+use crate::git::worker::{EventRx, OpKind, OpOutcome, RepoEvent, RepoHandle};
 
 /// toast 保持可见的时长。
 pub const TOAST_DURATION: Duration = Duration::from_secs(3);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastKind {
+    Info,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub struct Toast {
+    pub message: String,
+    pub kind: ToastKind,
+    pub at: Instant,
+}
+
+impl Toast {
+    pub fn info(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            kind: ToastKind::Info,
+            at: Instant::now(),
+        }
+    }
+
+    pub fn error(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            kind: ToastKind::Error,
+            at: Instant::now(),
+        }
+    }
+}
 
 /// 一个已打开仓库及其 worker 连接。
 pub struct RepoSession {
@@ -74,10 +105,10 @@ pub struct ViewState {
     pub selected: Option<RowKey>,
     pub focus: Option<RowKey>,
     pub hover: Option<RowKey>,
-    /// 预留给 T6 的提交区。
-    #[allow(dead_code)]
     pub commit_message: String,
-    pub toast: Option<(String, Instant)>,
+    pub toast: Option<Toast>,
+    /// 提交消息文本域当前是否拥有键盘焦点。
+    pub commit_input_focused: bool,
 }
 
 impl Default for ViewState {
@@ -88,6 +119,7 @@ impl Default for ViewState {
             hover: None,
             commit_message: String::new(),
             toast: None,
+            commit_input_focused: false,
         }
     }
 }
@@ -114,7 +146,7 @@ impl GitGApp {
             let path = PathBuf::from(argument);
             match Self::open_session(&path) {
                 Ok(session) => app.repo = Some(session),
-                Err(err) => app.view.toast = Some((err.user_message, Instant::now())),
+                Err(err) => app.view.toast = Some(Toast::error(err.user_message)),
             }
         }
         app
@@ -144,9 +176,24 @@ impl GitGApp {
         Ok(session)
     }
 
-    /// UI-05 的占位开关：T6 会报告文本输入框是否正在编辑。
-    fn is_editing(&self) -> bool {
-        false
+    /// UI-05 门控：提交文本域拥有键盘焦点时为 true。
+    pub fn is_editing(&self) -> bool {
+        self.view.commit_input_focused
+    }
+
+    /// 通过与提交按钮相同的路径发送提交请求。
+    pub fn submit_commit(&mut self) -> bool {
+        let Self { repo, view } = self;
+        let Some(session) = repo.as_ref() else {
+            return false;
+        };
+        if session.worker_dead {
+            return false;
+        }
+        let Some(snapshot) = session.snapshot.as_ref() else {
+            return false;
+        };
+        try_submit_commit(view, snapshot, &session.handle)
     }
 
     fn process_events(&mut self) {
@@ -175,10 +222,22 @@ impl GitGApp {
                     }
                 }
                 RepoEvent::Error(err) => {
-                    view.toast = Some((err.user_message, Instant::now()));
+                    view.toast = Some(Toast::error(err.user_message));
                 }
-                RepoEvent::OpFinished { op, result, .. } => match result {
-                    Ok(_outcome) => {
+                RepoEvent::OpFinished { op, result, .. } => match (op, result) {
+                    (OpKind::Commit, Ok(OpOutcome::Commit { oid })) => {
+                        view.commit_message.clear();
+                        let target = match session.snapshot.as_ref().map(|snapshot| &snapshot.head) {
+                            Some(HeadState::Normal { branch, .. }) => branch.clone(),
+                            Some(HeadState::Detached { .. })
+                            | Some(HeadState::Unborn)
+                            | None => "HEAD".to_string(),
+                        };
+                        let short: String = oid.chars().take(7).collect();
+                        view.toast =
+                            Some(Toast::info(format!("已提交 {short} 到 {target}")));
+                    }
+                    (op, Ok(_outcome)) => {
                         if matches!(op, OpKind::Stage | OpKind::Unstage) {
                             if let Some(snapshot) = &session.snapshot {
                                 let rows = flatten_rows(snapshot);
@@ -188,8 +247,8 @@ impl GitGApp {
                             }
                         }
                     }
-                    Err(err) => {
-                        view.toast = Some((err.user_message, Instant::now()));
+                    (_, Err(err)) => {
+                        view.toast = Some(Toast::error(err.user_message));
                     }
                 },
                 _ => {}
@@ -203,9 +262,27 @@ impl GitGApp {
     }
 
     fn handle_keyboard(&mut self, ui: &mut Ui<'_>) {
+        if ui.take_key(Key::Escape) {
+            if self.is_editing() {
+                ui.clear_focus();
+                self.view.commit_input_focused = false;
+            } else {
+                self.view.selected = None;
+            }
+            return;
+        }
+
+        let commit_shortcut = Shortcut::new(Key::Enter).ctrl();
+        if ui.input().shortcuts.contains(&commit_shortcut) {
+            // 也捕获 Enter，以免获得焦点的文本域同时插入换行。
+            ui.take_key(Key::Enter);
+            self.submit_commit();
+        }
+
         if self.is_editing() {
             return;
         }
+
         let Some(session) = self.repo.as_ref() else {
             return;
         };
@@ -239,10 +316,8 @@ impl GitGApp {
                 if let Some(row) = rows.iter().find(|row| row_matches(row, &focus)) {
                     match row.section {
                         ListSection::Conflict => {
-                            self.view.toast = Some((
-                                "冲突文件请先解决冲突".to_string(),
-                                Instant::now(),
-                            ));
+                            self.view.toast =
+                                Some(Toast::info("冲突文件请先解决冲突"));
                         }
                         ListSection::Staged => {
                             handle.unstage(row.path.clone());
@@ -253,10 +328,6 @@ impl GitGApp {
                     }
                 }
             }
-        }
-
-        if ui.take_key(Key::Escape) {
-            self.view.selected = None;
         }
     }
 }
@@ -270,8 +341,8 @@ impl App for GitGApp {
             session.handle.set_event_notifier(move || waker.wake());
         }
 
-        if let Some((_, at)) = &self.view.toast {
-            if at.elapsed() >= TOAST_DURATION {
+        if let Some(toast) = &self.view.toast {
+            if toast.at.elapsed() >= TOAST_DURATION {
                 self.view.toast = None;
             }
         }
@@ -279,8 +350,8 @@ impl App for GitGApp {
         self.handle_keyboard(ui);
         crate::ui::render(ui, self);
 
-        if let Some((_, at)) = &self.view.toast {
-            let remaining = TOAST_DURATION.saturating_sub(at.elapsed());
+        if let Some(toast) = &self.view.toast {
+            let remaining = TOAST_DURATION.saturating_sub(toast.at.elapsed());
             if !remaining.is_zero() {
                 ui.request_repaint_after(remaining);
             }
@@ -294,6 +365,71 @@ fn row_matches(row: &Row, key: &RowKey) -> bool {
 
 fn row_index(rows: &[Row], key: &RowKey) -> Option<usize> {
     rows.iter().position(|row| row_matches(row, key))
+}
+
+/// 提交按钮被禁用的原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitBlock {
+    Conflict,
+    EmptyMessage,
+    NoStaged,
+    Clean,
+}
+
+impl CommitBlock {
+    pub fn reason(self) -> &'static str {
+        match self {
+            CommitBlock::Conflict => "有冲突未解决",
+            CommitBlock::EmptyMessage => "请输入提交信息",
+            CommitBlock::NoStaged => "没有已暂存的改动",
+            CommitBlock::Clean => "工作区干净 · 没有可提交的改动",
+        }
+    }
+}
+
+/// 具有已暂存变更的非冲突条目数量。
+pub fn staged_count(snapshot: &Snapshot) -> usize {
+    snapshot
+        .entries
+        .iter()
+        .filter(|entry| !entry.conflict && entry.staged.is_some())
+        .count()
+}
+
+/// 提交按钮状态机：冲突 > 提交信息 > 已暂存改动。
+pub fn commit_button_state(snapshot: &Snapshot, message: &str) -> Result<(), CommitBlock> {
+    if snapshot.entries.iter().any(|entry| entry.conflict) {
+        return Err(CommitBlock::Conflict);
+    }
+    if snapshot.entries.is_empty() {
+        return Err(CommitBlock::Clean);
+    }
+    if message.trim().is_empty() {
+        return Err(CommitBlock::EmptyMessage);
+    }
+    if staged_count(snapshot) == 0 {
+        return Err(CommitBlock::NoStaged);
+    }
+    Ok(())
+}
+
+/// 显示在提交按钮上方的状态行。
+pub fn commit_status_text(snapshot: &Snapshot, message: &str) -> String {
+    let staged = staged_count(snapshot);
+    match commit_button_state(snapshot, message) {
+        Ok(()) => format!("已暂存 {staged} 个文件"),
+        Err(CommitBlock::Clean) => CommitBlock::Clean.reason().to_string(),
+        Err(block) => format!("已暂存 {staged} 个文件 · {}", block.reason()),
+    }
+}
+
+/// 如果按钮状态允许则发送提交请求；不清空消息。
+pub fn try_submit_commit(view: &mut ViewState, snapshot: &Snapshot, handle: &RepoHandle) -> bool {
+    if commit_button_state(snapshot, &view.commit_message).is_err() {
+        return false;
+    }
+    handle.commit(view.commit_message.clone());
+    true
 }
 
 /// 将 snapshot 展平为显示行：conflicts、staged，然后是 unstaged。
@@ -564,6 +700,7 @@ mod tests {
             hover: Some(key(ListSection::Unstaged, "untracked.txt")),
             commit_message: String::new(),
             toast: None,
+            commit_input_focused: false,
         };
         repair_view_rows(&mut view, &rows);
         assert!(view.selected.is_none());
@@ -679,6 +816,302 @@ mod tests {
         ctx.frame(&mut target, &mut app);
         assert!(app.view.selected.is_none());
         assert_eq!(app.view.focus, Some(rows[1].key()));
+
+        if let Some(session) = &app.repo {
+            session.handle.shutdown();
+        }
+    }
+    fn wait_for_snapshot(
+        ctx: &mut Context,
+        target: &mut Offscreen,
+        app: &mut GitGApp,
+        mut done: impl FnMut(&Snapshot) -> bool,
+    ) {
+        for _ in 0..200 {
+            ctx.frame(target, app);
+            let ready = app
+                .repo
+                .as_ref()
+                .and_then(|session| session.snapshot.as_ref())
+                .is_some_and(&mut done);
+            if ready {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("snapshot condition not reached in time");
+    }
+
+    #[test]
+    fn commit_button_state_covers_all_rules() {
+        // Unborn + staged + message -> 启用。
+        let unborn_staged = Snapshot {
+            head: HeadState::Unborn,
+            entries: vec![status("first.txt", Some(EntryKind::New), None, false)],
+        };
+        assert_eq!(commit_button_state(&unborn_staged, "first"), Ok(()));
+
+        // 即使消息为空，冲突也会阻止。
+        let conflict = sample_snapshot();
+        assert_eq!(
+            commit_button_state(&conflict, ""),
+            Err(CommitBlock::Conflict)
+        );
+        assert_eq!(commit_button_state(&conflict, "msg"), Err(CommitBlock::Conflict));
+
+        // 空/空白消息会阻止。
+        let staged = Snapshot {
+            head: HeadState::Normal {
+                branch: "main".into(),
+                oid: "abc".into(),
+                ahead: None,
+                behind: None,
+            },
+            entries: vec![status("a.txt", Some(EntryKind::Modified), None, false)],
+        };
+        assert_eq!(
+            commit_button_state(&staged, "   \n"),
+            Err(CommitBlock::EmptyMessage)
+        );
+
+        // 没有已暂存变更，但工作区有脏改动。
+        let unstaged_only = Snapshot {
+            head: HeadState::Unborn,
+            entries: vec![status("a.txt", None, Some(EntryKind::New), false)],
+        };
+        assert_eq!(
+            commit_button_state(&unstaged_only, "msg"),
+            Err(CommitBlock::NoStaged)
+        );
+        assert_eq!(
+            commit_status_text(&unstaged_only, "msg"),
+            "已暂存 0 个文件 · 没有已暂存的改动"
+        );
+
+        // 干净仓库。
+        let clean = Snapshot {
+            head: HeadState::Normal {
+                branch: "main".into(),
+                oid: "abc".into(),
+                ahead: None,
+                behind: None,
+            },
+            entries: Vec::new(),
+        };
+        assert_eq!(commit_button_state(&clean, "msg"), Err(CommitBlock::Clean));
+        assert_eq!(commit_button_state(&clean, ""), Err(CommitBlock::Clean));
+        assert_eq!(
+            commit_status_text(&clean, ""),
+            "工作区干净 · 没有可提交的改动"
+        );
+    }
+
+    #[test]
+    fn editing_gate_blocks_list_keys_and_esc_exits_input() {
+        let dir = crate::git::test_support::repo_with_changes();
+        let session = GitGApp::open_session(dir.path()).unwrap();
+        let mut app = GitGApp {
+            repo: Some(session),
+            view: ViewState::default(),
+        };
+        let mut target = test_target();
+        let mut ctx = Context::new(Theme::dark());
+        settle_snapshot(&mut ctx, &mut target, &mut app);
+
+        let snapshot = app
+            .repo
+            .as_ref()
+            .and_then(|session| session.snapshot.as_ref())
+            .expect("snapshot loaded");
+        let rows = flatten_rows(snapshot);
+        assert!(rows.len() >= 2);
+        let first = rows[0].key();
+        app.view.selected = Some(first.clone());
+
+        // 模拟输入焦点，此时 J 和 Down 不得移动列表状态。
+        app.view.commit_input_focused = true;
+        assert!(app.is_editing());
+        ctx.input.push_shortcut(Shortcut::new('j'));
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.view.selected, Some(first.clone()));
+
+        app.view.commit_input_focused = true;
+        ctx.input.push_key(Key::Down);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.view.focus.is_none());
+
+        app.view.commit_input_focused = true;
+        ctx.input.push_key(Key::Escape);
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.view.commit_input_focused);
+        assert_eq!(app.view.selected, Some(first.clone()));
+
+        // 关闭编辑后，J 再次移动选择。
+        ctx.input.push_shortcut(Shortcut::new('j'));
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.view.selected, Some(rows[1].key()));
+
+        if let Some(session) = &app.repo {
+            session.handle.shutdown();
+        }
+    }
+
+    #[test]
+    fn offscreen_stage_commit_loop_normal_repo() {
+        let dir = crate::git::test_support::repo_with_unstaged_change();
+        let session = GitGApp::open_session(dir.path()).unwrap();
+        let mut app = GitGApp {
+            repo: Some(session),
+            view: ViewState::default(),
+        };
+        let mut target = test_target();
+        let mut ctx = Context::new(Theme::dark());
+
+        wait_for_snapshot(&mut ctx, &mut target, &mut app, |snapshot| {
+            snapshot
+                .entries
+                .iter()
+                .any(|entry| entry.unstaged.is_some())
+        });
+
+        let path = PathBuf::from("tracked.txt");
+        app.repo
+            .as_ref()
+            .unwrap()
+            .handle
+            .stage(path.clone());
+        wait_for_snapshot(&mut ctx, &mut target, &mut app, |snapshot| {
+            snapshot
+                .entries
+                .iter()
+                .any(|entry| entry.staged.is_some())
+        });
+
+        app.view.commit_message = "test: first".to_string();
+        if let Some(snapshot) = app.repo.as_ref().and_then(|session| session.snapshot.as_ref()) {
+            assert_eq!(
+                commit_button_state(snapshot, &app.view.commit_message),
+                Ok(())
+            );
+        }
+        assert!(app.submit_commit());
+
+        wait_for_snapshot(&mut ctx, &mut target, &mut app, |snapshot| {
+            snapshot.entries.is_empty() && matches!(snapshot.head, HeadState::Normal { .. })
+        });
+
+        assert!(app.view.commit_message.is_empty());
+        let toast = app.view.toast.as_ref().expect("toast after commit");
+        assert_eq!(toast.kind, ToastKind::Info);
+        assert!(toast.message.starts_with("已提交 "));
+        assert!(toast.message.contains(" 到 "));
+        assert_eq!(
+            crate::git::test_support::latest_commit_subject(dir.path()).as_deref(),
+            Some("test: first")
+        );
+
+        if let Some(session) = &app.repo {
+            session.handle.shutdown();
+        }
+    }
+
+    #[test]
+    fn offscreen_stage_commit_loop_unborn_repo() {
+        let dir = crate::git::test_support::repo_unborn();
+        let session = GitGApp::open_session(dir.path()).unwrap();
+        let mut app = GitGApp {
+            repo: Some(session),
+            view: ViewState::default(),
+        };
+        let mut target = test_target();
+        let mut ctx = Context::new(Theme::dark());
+
+        wait_for_snapshot(&mut ctx, &mut target, &mut app, |snapshot| {
+            matches!(snapshot.head, HeadState::Unborn) && !snapshot.entries.is_empty()
+        });
+
+        let path = PathBuf::from("first.txt");
+        app.repo
+            .as_ref()
+            .unwrap()
+            .handle
+            .stage(path.clone());
+        wait_for_snapshot(&mut ctx, &mut target, &mut app, |snapshot| {
+            snapshot
+                .entries
+                .iter()
+                .any(|entry| entry.staged.is_some())
+        });
+
+        app.view.commit_message = "test: first".to_string();
+        // Unborn + staged + message 必须启用，以便进行首次提交。
+        if let Some(snapshot) = app.repo.as_ref().and_then(|session| session.snapshot.as_ref()) {
+            assert_eq!(
+                commit_button_state(snapshot, &app.view.commit_message),
+                Ok(())
+            );
+        }
+        assert!(app.submit_commit());
+
+        wait_for_snapshot(&mut ctx, &mut target, &mut app, |snapshot| {
+            snapshot.entries.is_empty()
+                && matches!(snapshot.head, HeadState::Normal { ref oid, .. } if !oid.is_empty())
+        });
+
+        assert!(app.view.commit_message.is_empty());
+        let toast = app.view.toast.as_ref().expect("toast after first commit");
+        assert_eq!(toast.kind, ToastKind::Info);
+        assert!(toast.message.starts_with("已提交 "));
+        assert_eq!(
+            crate::git::test_support::latest_commit_subject(dir.path()).as_deref(),
+            Some("test: first")
+        );
+
+        if let Some(session) = &app.repo {
+            session.handle.shutdown();
+        }
+    }
+
+    #[test]
+    fn offscreen_ctrl_enter_submits_when_ready() {
+        let dir = crate::git::test_support::repo_with_unstaged_change();
+        let session = GitGApp::open_session(dir.path()).unwrap();
+        let mut app = GitGApp {
+            repo: Some(session),
+            view: ViewState::default(),
+        };
+        let mut target = test_target();
+        let mut ctx = Context::new(Theme::dark());
+
+        wait_for_snapshot(&mut ctx, &mut target, &mut app, |snapshot| {
+            snapshot
+                .entries
+                .iter()
+                .any(|entry| entry.unstaged.is_some())
+        });
+        app.repo
+            .as_ref()
+            .unwrap()
+            .handle
+            .stage(PathBuf::from("tracked.txt"));
+        wait_for_snapshot(&mut ctx, &mut target, &mut app, |snapshot| {
+            snapshot
+                .entries
+                .iter()
+                .any(|entry| entry.staged.is_some())
+        });
+
+        app.view.commit_message = "test: shortcut".to_string();
+        ctx.input.push_shortcut(Shortcut::new(Key::Enter).ctrl());
+        ctx.frame(&mut target, &mut app);
+        wait_for_snapshot(&mut ctx, &mut target, &mut app, |snapshot| {
+            snapshot.entries.is_empty()
+        });
+        assert!(app.view.commit_message.is_empty());
+        assert_eq!(
+            crate::git::test_support::latest_commit_subject(dir.path()).as_deref(),
+            Some("test: shortcut")
+        );
 
         if let Some(session) = &app.repo {
             session.handle.shutdown();
