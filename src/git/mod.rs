@@ -1,0 +1,14 @@
+//! Git 数据模型与引擎契约。
+//!
+//! 此处的类型是 Git 引擎（worker）与 UI 之间的共享契约。
+//! 本模块不依赖任何 UI 类型，UI 代码也不得依赖 `git2`。
+
+#![allow(dead_code)]
+
+pub mod engine;
+pub mod types;
+
+#[allow(unused_imports)]
+pub use engine::{GitEngine, GitError, GitErrorKind};
+#[allow(unused_imports)]
+pub use types::*;

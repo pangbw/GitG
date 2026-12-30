@@ -10,3 +10,7 @@ readme = "README.md"
 
 [dependencies]
 cpui = "0.4.3"
+git2 = "0.20"
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,81 @@
+//! Git 引擎契约。
+//!
+//! 引擎由单个 worker 独占拥有；每个方法都接收 `&mut self`。
+//! 实现不得通过此 trait 泄漏 `git2`（或任何其他后端）的错误类型。
+
+use std::fmt;
+use std::path::Path;
+
+use super::types::{
+    BranchInfo, Capabilities, CommitDetail, DiffArea, FileDiff, GraphRow, PullStrategy, PushOptions,
+    PushOutcome, RepoOpState, Snapshot, SyncProgress, WorktreeInfo,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitErrorKind {
+    NotARepo,
+    Io,
+    NotFound,
+    Auth,
+    Network,
+    Conflict,
+    NonFastForward,
+    NothingToCommit,
+    InvalidMessage,
+    Unsupported,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitError {
+    pub kind: GitErrorKind,
+    pub user_message: String,
+}
+
+impl fmt::Display for GitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.user_message)
+    }
+}
+
+impl std::error::Error for GitError {}
+
+pub trait GitEngine: Sized {
+    fn open(path: &Path) -> Result<Self, GitError>;
+    /// 取自同一原子时刻的 HEAD 与文件状态。
+    fn snapshot(&mut self) -> Result<Snapshot, GitError>;
+    fn diff(&mut self, path: &Path, area: DiffArea) -> Result<FileDiff, GitError>;
+    fn stage(&mut self, path: &Path) -> Result<(), GitError>;
+    fn unstage(&mut self, path: &Path) -> Result<(), GitError>;
+    fn stage_all(&mut self) -> Result<(), GitError>;
+    fn unstage_all(&mut self) -> Result<(), GitError>;
+    /// 返回新提交的 oid。
+    fn commit(&mut self, message: &str) -> Result<String, GitError>;
+    fn graph(&mut self, limit: usize) -> Result<Vec<GraphRow>, GitError>;
+    fn commit_detail(&mut self, oid: &str) -> Result<CommitDetail, GitError>;
+    fn commit_diff(&mut self, oid: &str, path: &Path) -> Result<FileDiff, GitError>;
+    fn branches(&mut self) -> Result<Vec<BranchInfo>, GitError>;
+    fn worktrees(&mut self) -> Result<Vec<WorktreeInfo>, GitError>;
+    fn op_state(&mut self) -> Result<RepoOpState, GitError>;
+    fn checkout_branch(&mut self, branch: &str) -> Result<(), GitError>;
+    fn fetch(
+        &mut self,
+        remote: Option<&str>,
+        progress: &mut dyn FnMut(SyncProgress),
+    ) -> Result<(), GitError>;
+    fn pull(
+        &mut self,
+        strategy: PullStrategy,
+        progress: &mut dyn FnMut(SyncProgress),
+    ) -> Result<(), GitError>;
+    fn push(
+        &mut self,
+        opts: PushOptions,
+        progress: &mut dyn FnMut(SyncProgress),
+    ) -> Result<PushOutcome, GitError>;
+    fn merge(&mut self, branch: &str) -> Result<(), GitError>;
+    fn rebase(&mut self, onto: &str) -> Result<(), GitError>;
+    fn continue_op(&mut self) -> Result<(), GitError>;
+    fn abort_op(&mut self) -> Result<(), GitError>;
+    fn capabilities(&mut self) -> Capabilities;
+}
