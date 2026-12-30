@@ -945,7 +945,7 @@ pub struct GitGApp {
     /// 上次推送给 CPUI 的主题，以便仅在变化时应用。
     pub applied_theme: Option<ThemeMode>,
     /// 最近一次评估缩放补偿时看到的显示缩放（scale_factor / zoom）。
-    pub last_display_scale: Option<f32>,
+    pub last_view_key: Option<(i32, i32, i32, i32, Option<(i32, i32, i32)>)>,
 }
 
 impl GitGApp {
@@ -1683,34 +1683,59 @@ pub fn desired_zoom(
 }
 
 impl GitGApp {
-    /// 逻辑视口小于最小设计尺寸时（小屏 + 高 DPI 上报，例如 WSLg 把 1440×864 的屏报成 2×），
-    /// 把界面缩放补偿回物理像素尺寸，避免布局只露出左上角、抽屉和提交框被挤出窗口。
-    /// Wayland 下 wl_output 的 scale 可能在首帧之后才到达，因此每次显示缩放变化都重新评估。
+    /// 窗口逻辑尺寸超出显示器工作区时（典型是 WSLg/Weston 按整数 2× 上报缩放，
+    /// 1100×720 逻辑会变成 2200×1440 物理，超出屏幕被合成器裁掉，界面只剩左上角），
+    /// 把逻辑窗口缩到工作区内；若缩完仍小于最小设计视口，再把界面缩放补偿回物理尺寸。
+    /// Wayland 下 wl_output 的 scale 与显示器信息可能在首帧之后才到达，因此每次变化都重新评估。
     fn compensate_small_viewport(&mut self, ui: &mut Ui<'_>) {
         let (w, h) = ui.window_size();
         let zoom = ui.zoom().max(0.01);
         let display_scale = ui.scale_factor() / zoom;
-        if self
-            .last_display_scale
-            .is_some_and(|last| (last - display_scale).abs() <= 1e-4)
-        {
+        let monitor = ui.window_monitor();
+        let mon_key = monitor.map(|m| {
+            (
+                m.work_area.w.round() as i32,
+                m.work_area.h.round() as i32,
+                (m.scale * 100.0) as i32,
+            )
+        });
+        let key = (
+            w.round() as i32,
+            h.round() as i32,
+            (display_scale * 100.0) as i32,
+            zoom_key(zoom),
+            mon_key,
+        );
+        if self.last_view_key == Some(key) {
             return;
         }
-        self.last_display_scale = Some(display_scale);
-        match desired_zoom(w, h, display_scale, zoom) {
-            Some(applied_zoom) => {
-                eprintln!(
-                    "[gitg] window={w:.0}x{h:.0} display_scale={display_scale:.2} zoom={zoom:.2} -> applied_zoom={applied_zoom:.2}"
-                );
-                ui.set_zoom(applied_zoom);
-            }
-            None => {
-                eprintln!(
-                    "[gitg] window={w:.0}x{h:.0} display_scale={display_scale:.2} zoom={zoom:.2}"
-                );
+        self.last_view_key = Some(key);
+        eprintln!(
+            "[gitg] window={w:.0}x{h:.0} display_scale={display_scale:.2} zoom={zoom:.2} monitor={mon_key:?}"
+        );
+        if let Some(m) = monitor {
+            let max_w = (m.work_area.w - 8.0).max(MIN_VIEW_W);
+            let max_h = (m.work_area.h - 32.0).max(MIN_VIEW_H);
+            if w > max_w || h > max_h {
+                let (nw, nh) = (w.min(max_w), h.min(max_h));
+                eprintln!("[gitg] resize window to {nw:.0}x{nh:.0} (monitor work area {:.0}x{:.0})", m.work_area.w, m.work_area.h);
+                ui.set_window_size(nw, nh);
+                return;
             }
         }
+        match desired_zoom(w, h, display_scale, zoom) {
+            Some(applied_zoom) => {
+                eprintln!("[gitg] applied_zoom={applied_zoom:.2}");
+                ui.set_zoom(applied_zoom);
+            }
+            None => {}
+        }
     }
+}
+
+/// 把 zoom 量化成便于比较的整数键（0.01 精度）。
+fn zoom_key(zoom: f32) -> i32 {
+    (zoom * 100.0).round() as i32
 }
 
 impl App for GitGApp {
