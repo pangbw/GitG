@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::Path;
 
-use git2::{IndexAddOption, Repository, Signature};
+use git2::{IndexAddOption, Oid, Repository, Signature};
 use tempfile::TempDir;
 
 fn init_repo() -> (TempDir, Repository) {
@@ -54,6 +54,10 @@ fn write_file(root: &Path, relative: &str, content: &str) {
 }
 
 fn commit_all(repo: &Repository, message: &str) {
+    let _ = commit_all_with_oid(repo, message);
+}
+
+fn commit_all_with_oid(repo: &Repository, message: &str) -> Oid {
     let mut index = repo.index().expect("index");
     index
         .add_all(["*"].iter(), IndexAddOption::DEFAULT, None)
@@ -77,7 +81,7 @@ fn commit_all(repo: &Repository, message: &str) {
         &tree,
         &parent_refs,
     )
-    .expect("commit");
+    .expect("commit")
 }
 
 /// 包含一个已提交文件且该文件有未暂存修改的临时仓库。
@@ -103,4 +107,58 @@ pub fn latest_commit_subject(path: &Path) -> Option<String> {
     let head = repo.head().ok()?;
     let commit = head.peel_to_commit().ok()?;
     commit.summary().map(str::to_string)
+}
+
+/// 包含 3 个提交（其中一个是合并提交）的临时仓库：
+/// base -> branch work -> 原分支上的合并提交。
+pub fn repo_with_merge_graph() -> TempDir {
+    let (dir, repo) = init_repo();
+    write_file(dir.path(), "base.txt", "base\n");
+    let base = commit_all_with_oid(&repo, "base");
+    let main_branch = repo
+        .head()
+        .expect("head")
+        .shorthand()
+        .expect("branch name")
+        .to_string();
+    repo.branch("b", &repo.find_commit(base).expect("base commit"), false)
+        .expect("create branch b");
+
+    repo.set_head("refs/heads/b").expect("set head b");
+    let mut checkout = git2::build::CheckoutBuilder::new();
+    checkout.force();
+    repo.checkout_head(Some(&mut checkout)).expect("checkout b");
+    write_file(dir.path(), "b.txt", "branch\n");
+    let branch_commit = commit_all_with_oid(&repo, "branch work");
+
+    repo.set_head(&format!("refs/heads/{main_branch}"))
+        .expect("set head main");
+    let mut checkout = git2::build::CheckoutBuilder::new();
+    checkout.force();
+    repo.checkout_head(Some(&mut checkout))
+        .expect("checkout main");
+    let annotated = repo
+        .find_annotated_commit(branch_commit)
+        .expect("annotated branch");
+    repo.merge(&[&annotated], None, None).expect("merge branch");
+    let merge_tree_id = {
+        let mut index = repo.index().expect("index");
+        let id = index.write_tree().expect("write tree");
+        index.write().expect("write index");
+        id
+    };
+    let merge_tree = repo.find_tree(merge_tree_id).expect("merge tree");
+    let signature = Signature::now("Test", "test@example.com").expect("signature");
+    let base_commit = repo.find_commit(base).expect("base commit");
+    let branch_obj = repo.find_commit(branch_commit).expect("branch commit");
+    repo.commit(
+        Some("HEAD"),
+        &signature,
+        &signature,
+        "merge b",
+        &merge_tree,
+        &[&base_commit, &branch_obj],
+    )
+    .expect("merge commit");
+    dir
 }

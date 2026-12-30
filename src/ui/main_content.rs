@@ -1,41 +1,375 @@
-use cpui::Ui;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::app::GitGApp;
+use cpui::{
+    Align, Color, LineCap, Painter, Path, Rect, StrokeStyle, Style, Theme, Ui,
+};
 
-/// 右侧主内容区占位，T8 接入 Git 提交图。
+use crate::app::{relative_time, GitGApp, Toast};
+use crate::git::types::{GraphRow, HeadState, RefBadge, RefKind, Snapshot};
+
+const GRAPH_HEADER_HEIGHT: f32 = 34.0;
+const GRAPH_ROW_HEIGHT: f32 = 30.0;
+const GRAPH_MIN_WIDTH: f32 = 46.0;
+const LANE_START_X: f32 = 10.0;
+const LANE_SPACING: f32 = 18.0;
+const MAX_LANES: usize = 8;
+
+/// 图 lane 的水平中心，限制在引擎的 lane 上限内。
+pub fn lane_x(lane: usize) -> f32 {
+    LANE_START_X + lane.min(MAX_LANES - 1) as f32 * LANE_SPACING
+}
+
+fn graph_column_width(rows: &[GraphRow]) -> f32 {
+    let mut max_lane = 0usize;
+    for row in rows {
+        max_lane = max_lane.max(row.lane);
+        for edge in &row.edges {
+            max_lane = max_lane.max(edge.from_lane).max(edge.to_lane);
+        }
+    }
+    let max_lane = max_lane.min(MAX_LANES - 1);
+    (lane_x(max_lane) + 10.0).max(GRAPH_MIN_WIDTH)
+}
+
+fn head_label(snapshot: Option<&Snapshot>) -> String {
+    match snapshot.map(|snapshot| &snapshot.head) {
+        Some(HeadState::Normal { branch, .. }) => branch.clone(),
+        Some(HeadState::Detached { oid }) => format!("HEAD@{}", short_hash(oid)),
+        Some(HeadState::Unborn) | None => "HEAD".to_string(),
+    }
+}
+
+fn short_hash(hash: &str) -> String {
+    hash.chars().take(7).collect()
+}
+
+/// 右侧提交图视图。
 pub fn render(ui: &mut Ui<'_>, app: &mut GitGApp) {
     let theme = ui.theme();
+    let GitGApp { repo, view } = app;
+    let Some(session) = repo.as_ref() else {
+        ui.column()
+            .fill()
+            .items_center()
+            .justify_center()
+            .gap(8)
+            .children(|ui| {
+                ui.text("打开仓库（T14 实现）").muted();
+                ui.text("可以运行 cargo run -- <路径> 直接打开仓库")
+                    .text_sm()
+                    .muted();
+            });
+        return;
+    };
 
-    match &app.repo {
-        Some(session) => {
-            let worker_dead = session.worker_dead;
-            let name = session.name.clone();
-            ui.column()
-                .fill()
+    if session.worker_dead {
+        ui.column()
+            .fill()
+            .items_center()
+            .justify_center()
+            .children(|ui| {
+                ui.text("仓库连接已断开").text_color(theme.danger);
+            });
+        return;
+    }
+
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0);
+    let selected_commit = view.selected_commit.clone();
+    let rows = &session.graph;
+    let graph_width = graph_column_width(rows);
+    let head_text = head_label(session.snapshot.as_ref());
+    let mut filter_clicked = false;
+
+    ui.column()
+        .fill()
+        .bg(theme.background)
+        .children(|ui| {
+            ui.row()
+                .w_fill()
+                .h(GRAPH_HEADER_HEIGHT)
+                .px(12)
                 .items_center()
-                .justify_center()
-                .gap(8)
+                .justify_between()
                 .children(|ui| {
-                    if worker_dead {
-                        ui.text("仓库连接已断开").text_color(theme.danger);
-                    } else {
-                        ui.text("GitGraph（T8 实现）").muted();
-                        ui.text(&name).text_sm().muted();
+                    ui.row()
+                        .fill()
+                        .items_center()
+                        .gap(6)
+                        .overflow_hidden()
+                        .children(|ui| {
+                            ui.text("提交图").font_semibold();
+                            ui.text(format_args!(
+                                "· {} · {} · 最近 {} 条",
+                                session.name,
+                                head_text,
+                                rows.len()
+                            ))
+                            .text_sm()
+                            .muted()
+                            .truncate()
+                            .w_fill();
+                        });
+                    if ui.button("筛选").small().ghost().clicked() {
+                        filter_clicked = true;
                     }
                 });
-        }
-        None => {
-            ui.column()
-                .fill()
-                .items_center()
-                .justify_center()
-                .gap(8)
-                .children(|ui| {
-                    ui.text("打开仓库（T14 实现）").muted();
-                    ui.text("可以运行 cargo run -- <路径> 直接打开仓库")
-                        .text_sm()
-                        .muted();
+            ui.separator();
+
+            if rows.is_empty() {
+                ui.column()
+                    .fill()
+                    .items_center()
+                    .justify_center()
+                    .children(|ui| {
+                        if session.graph_loading {
+                            ui.text("正在加载提交图…").text_sm().muted();
+                        } else {
+                            ui.text("还没有提交 · 做出第一次提交后会显示在这里")
+                                .text_sm()
+                                .muted();
+                        }
+                    });
+            } else {
+                let mut clicked_commit: Option<String> = None;
+                let mut active_above = [false; MAX_LANES];
+                ui.scroll().fill().children(|ui| {
+                    for row in rows {
+                        let above = active_above;
+                        let is_selected =
+                            selected_commit.as_deref() == Some(row.hash.as_str());
+                        if render_graph_row(
+                            ui,
+                            row,
+                            &above,
+                            graph_width,
+                            is_selected,
+                            now_secs,
+                        ) {
+                            clicked_commit = Some(row.hash.clone());
+                        }
+                        let lane = row.lane.min(MAX_LANES - 1);
+                        active_above[lane] = false;
+                        for edge in &row.edges {
+                            let to = edge.to_lane.min(MAX_LANES - 1);
+                            active_above[to] = true;
+                        }
+                    }
                 });
+                if let Some(hash) = clicked_commit {
+                    view.selected_commit = Some(hash);
+                }
+            }
+
+            if filter_clicked {
+                view.toast = Some(Toast::info("筛选：后续版本"));
+            }
+        });
+}
+
+fn render_graph_row(
+    ui: &mut Ui<'_>,
+    row: &GraphRow,
+    active_above: &[bool; MAX_LANES],
+    graph_width: f32,
+    is_selected: bool,
+    now_secs: i64,
+) -> bool {
+    let theme = ui.theme();
+    let row_bg = if is_selected {
+        theme.background.mix(theme.accent, 0.14)
+    } else {
+        theme.background
+    };
+    let strip = if is_selected { theme.accent } else { row_bg };
+    let style = Style::row()
+        .w_fill()
+        .h(GRAPH_ROW_HEIGHT)
+        .pr(10)
+        .items_center()
+        .bg(row_bg);
+
+    let (_, response) = ui.container(style).children_with_response(|ui| {
+        ui.container(Style::default().w(2).h_fill().bg(strip));
+        ui.canvas(graph_width, GRAPH_ROW_HEIGHT)
+            .pointer_events_none()
+            .paint(|p| draw_graph_cell(p, row, active_above, row_bg));
+        ui.row()
+            .w_fill()
+            .pl(4)
+            .gap(5)
+            .items_center()
+            .overflow_hidden()
+            .children(|ui| {
+                for badge in &row.refs {
+                    render_badge(ui, badge, &theme);
+                }
+                let subject = if row.subject.trim().is_empty() {
+                    "（无提交信息）"
+                } else {
+                    row.subject.as_str()
+                };
+                ui.text(subject).truncate().w_fill();
+            });
+        let author = if row.author.trim().is_empty() {
+            "—"
+        } else {
+            row.author.as_str()
+        };
+        ui.text(author)
+            .text_sm()
+            .muted()
+            .truncate()
+            .w(52.0)
+            .text_align(Align::End);
+        ui.text(relative_time(now_secs, row.time))
+            .text_sm()
+            .muted()
+            .truncate()
+            .w(76.0)
+            .text_align(Align::End);
+    });
+
+    response.clicked()
+}
+
+fn render_badge(ui: &mut Ui<'_>, badge: &RefBadge, theme: &Theme) {
+    let (foreground, background, border) = match badge.kind {
+        RefKind::Head => (theme.accent_foreground, theme.accent, theme.accent),
+        RefKind::LocalBranch => (theme.accent, theme.accent.alpha(0.12), theme.accent),
+        RefKind::Remote => (theme.muted_foreground, theme.surface, theme.border_strong),
+        RefKind::Tag => (theme.warning, theme.warning.alpha(0.12), theme.warning),
+    };
+    ui.container(
+        Style::row()
+            .items_center()
+            .px(5.0)
+            .py(1.0)
+            .rounded(theme.radius_lg)
+            .border(1.0, border)
+            .bg(background),
+    )
+    .children(|ui| {
+        ui.text(&badge.name)
+            .text_size(10.0)
+            .mono()
+            .text_color(foreground);
+    });
+}
+
+fn lane_color(lane: usize, theme: &Theme) -> Color {
+    match lane.min(MAX_LANES - 1) % 4 {
+        0 => theme.accent,
+        1 => theme.success,
+        2 => theme.warning,
+        _ => theme.danger,
+    }
+}
+
+fn draw_graph_cell(
+    p: &mut Painter<'_>,
+    row: &GraphRow,
+    active_above: &[bool; MAX_LANES],
+    row_bg: Color,
+) {
+    let theme = *p.theme();
+    let height = GRAPH_ROW_HEIGHT;
+    let mid_y = height / 2.0;
+    let line_width = 1.6;
+    let row_lane = row.lane.min(MAX_LANES - 1);
+
+    // 来自上一行的入向竖线。当前行自身的 lane 在节点处终止；
+    // 贯穿的 lane 继续延伸到底部。
+    for (lane, active) in active_above.iter().enumerate() {
+        if !*active {
+            continue;
         }
+        let x = lane_x(lane);
+        let end_y = if lane == row_lane { mid_y } else { height };
+        p.line(
+            (x, 0.0),
+            (x, end_y),
+            line_width,
+            lane_color(lane, &theme),
+        );
+    }
+
+    // 从节点到下方 lane 的出向边。
+    for edge in &row.edges {
+        let from = edge.from_lane.min(MAX_LANES - 1);
+        let to = edge.to_lane.min(MAX_LANES - 1);
+        let x0 = lane_x(from);
+        let x1 = lane_x(to);
+        let color = lane_color(to, &theme);
+        if from == to {
+            p.line((x0, mid_y), (x0, height), line_width, color);
+        } else {
+            let mut path = Path::new();
+            path.move_to(x0, mid_y);
+            let middle = (mid_y + height) / 2.0;
+            path.cubic_to(x0, middle, x1, middle, x1, height);
+            p.stroke_path(
+                &path,
+                StrokeStyle::new(line_width).cap(LineCap::Round),
+                color,
+            );
+        }
+    }
+
+    // 空心节点：先用行背景填充遮住内部线条，再画 2px 的 lane 色圆环。
+    let center_x = lane_x(row_lane);
+    p.rounded(
+        Rect::new(center_x - 4.5, mid_y - 4.5, 9.0, 9.0),
+        4.5,
+        row_bg,
+    );
+    p.circle((center_x, mid_y), 4.0, 2.0, lane_color(row_lane, &theme));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::types::{EdgeKind, GraphEdge};
+
+    #[test]
+    fn lane_positions_follow_spacing_and_clamp() {
+        assert_eq!(lane_x(0), 10.0);
+        assert_eq!(lane_x(1), 28.0);
+        assert_eq!(lane_x(2), 46.0);
+        assert_eq!(lane_x(7), 136.0);
+        assert_eq!(lane_x(8), 136.0);
+        assert_eq!(lane_x(usize::MAX), 136.0);
+    }
+
+    #[test]
+    fn graph_column_width_expands_only_for_extra_lanes() {
+        assert_eq!(graph_column_width(&[]), 46.0);
+        let row = GraphRow {
+            hash: "a".repeat(40),
+            subject: "subject".to_string(),
+            author: "Test".to_string(),
+            time: 0,
+            parents: Vec::new(),
+            refs: Vec::new(),
+            lane: 0,
+            edges: vec![GraphEdge {
+                from_lane: 0,
+                to_lane: 1,
+                kind: EdgeKind::BranchOut,
+            }],
+        };
+        assert_eq!(graph_column_width(&[row.clone()]), 46.0);
+        let wider = GraphRow {
+            lane: 2,
+            edges: vec![GraphEdge {
+                from_lane: 2,
+                to_lane: 2,
+                kind: EdgeKind::Straight,
+            }],
+            ..row
+        };
+        assert!(graph_column_width(&[wider]) > 46.0);
     }
 }

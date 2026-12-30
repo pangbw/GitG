@@ -3,11 +3,14 @@ use std::time::{Duration, Instant};
 
 use cpui::{App, Key, Shortcut, Ui};
 
-use crate::git::types::{EntryKind, HeadState, Job, JobState, Snapshot};
+use crate::git::types::{EntryKind, GraphRow, HeadState, Job, JobState, Snapshot};
 use crate::git::worker::{EventRx, OpKind, OpOutcome, RepoEvent, RepoHandle};
 
 /// toast 保持可见的时长。
 pub const TOAST_DURATION: Duration = Duration::from_secs(3);
+
+/// 图视图请求的最近提交数量。
+pub const GRAPH_LIMIT: usize = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastKind {
@@ -47,6 +50,8 @@ pub struct RepoSession {
     pub handle: RepoHandle,
     pub events: EventRx,
     pub snapshot: Option<Snapshot>,
+    pub graph: Vec<GraphRow>,
+    pub graph_loading: bool,
     pub active_job: Option<Job>,
     pub worker_dead: bool,
 }
@@ -109,6 +114,8 @@ pub struct ViewState {
     pub toast: Option<Toast>,
     /// 提交消息文本域当前是否拥有键盘焦点。
     pub commit_input_focused: bool,
+    /// 图视图中选中的提交行。
+    pub selected_commit: Option<String>,
 }
 
 impl Default for ViewState {
@@ -120,6 +127,7 @@ impl Default for ViewState {
             commit_message: String::new(),
             toast: None,
             commit_input_focused: false,
+            selected_commit: None,
         }
     }
 }
@@ -169,10 +177,13 @@ impl GitGApp {
             handle,
             events,
             snapshot: None,
+            graph: Vec::new(),
+            graph_loading: true,
             active_job: None,
             worker_dead: false,
         };
         session.handle.snapshot();
+        session.handle.graph(GRAPH_LIMIT);
         Ok(session)
     }
 
@@ -208,11 +219,24 @@ impl GitGApp {
             };
             match event {
                 RepoEvent::Snapshot { snapshot, .. } => {
+                    let old_head = session.snapshot.as_ref().map(|old| old.head.clone());
+                    let head_changed = old_head
+                        .as_ref()
+                        .is_some_and(|head| head != &snapshot.head);
                     session.snapshot = Some(snapshot);
                     if let Some(snapshot) = &session.snapshot {
                         let rows = flatten_rows(snapshot);
                         repair_view_rows(view, &rows);
                     }
+                    if head_changed {
+                        session.graph_loading = true;
+                        session.handle.graph(GRAPH_LIMIT);
+                    }
+                }
+                RepoEvent::Graph { rows, .. } => {
+                    session.graph = rows;
+                    session.graph_loading = false;
+                    repair_selected_commit(view, &session.graph);
                 }
                 RepoEvent::Job(job) => {
                     if job.state == JobState::Finished {
@@ -430,6 +454,49 @@ pub fn try_submit_commit(view: &mut ViewState, snapshot: &Snapshot, handle: &Rep
     }
     handle.commit(view.commit_message.clone());
     true
+}
+
+/// 如果选中的提交仍然存在则保留，否则回退到第一行。
+pub fn repair_selected_commit(view: &mut ViewState, rows: &[GraphRow]) {
+    let exists = view
+        .selected_commit
+        .as_ref()
+        .is_some_and(|hash| rows.iter().any(|row| row.hash == *hash));
+    if !exists {
+        view.selected_commit = rows.first().map(|row| row.hash.clone());
+    }
+}
+
+/// 相对于 `now_secs` 格式化提交时间（两者均为 Unix 秒）。
+pub fn relative_time(now_secs: i64, time: i64) -> String {
+    let diff = now_secs.saturating_sub(time).max(0);
+    if diff < 60 {
+        "刚刚".to_string()
+    } else if diff < 3_600 {
+        format!("{} 分钟前", diff / 60)
+    } else if diff < 86_400 {
+        format!("{} 小时前", diff / 3_600)
+    } else if diff < 30 * 86_400 {
+        format!("{} 天前", diff / 86_400)
+    } else {
+        let days = time.div_euclid(86_400);
+        let (year, month, day) = days_to_date(days);
+        format!("{year:04}-{month:02}-{day:02}")
+    }
+}
+
+fn days_to_date(days_since_epoch: i64) -> (i64, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    (year, month as u32, day as u32)
 }
 
 /// 将 snapshot 展平为显示行：conflicts、staged，然后是 unstaged。
@@ -701,6 +768,7 @@ mod tests {
             commit_message: String::new(),
             toast: None,
             commit_input_focused: false,
+            selected_commit: None,
         };
         repair_view_rows(&mut view, &rows);
         assert!(view.selected.is_none());
@@ -1112,6 +1180,156 @@ mod tests {
             crate::git::test_support::latest_commit_subject(dir.path()).as_deref(),
             Some("test: shortcut")
         );
+
+        if let Some(session) = &app.repo {
+            session.handle.shutdown();
+        }
+    }
+    #[test]
+    fn relative_time_boundaries() {
+        let now = 1_700_000_000;
+        assert_eq!(relative_time(now, now), "刚刚");
+        assert_eq!(relative_time(now, now - 59), "刚刚");
+        assert_eq!(relative_time(now, now - 60), "1 分钟前");
+        assert_eq!(relative_time(now, now - 59 * 60), "59 分钟前");
+        assert_eq!(relative_time(now, now - 3_600), "1 小时前");
+        assert_eq!(relative_time(now, now - 86_400), "1 天前");
+        assert_eq!(relative_time(now, now - 29 * 86_400), "29 天前");
+        assert_eq!(relative_time(40 * 86_400, 0), "1970-01-01");
+        assert_eq!(relative_time(now + 40 * 86_400, now), "2023-11-14");
+    }
+
+    fn graph_row(hash: &str) -> GraphRow {
+        GraphRow {
+            hash: hash.to_string(),
+            subject: "subject".to_string(),
+            author: "Test".to_string(),
+            time: 0,
+            parents: Vec::new(),
+            refs: Vec::new(),
+            lane: 0,
+            edges: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn selected_commit_repairs_to_head_or_clears() {
+        let mut view = ViewState::default();
+        let rows = vec![graph_row("aaa")];
+        repair_selected_commit(&mut view, &rows);
+        assert_eq!(view.selected_commit.as_deref(), Some("aaa"));
+        view.selected_commit = Some("bbb".to_string());
+        repair_selected_commit(&mut view, &rows);
+        assert_eq!(view.selected_commit.as_deref(), Some("aaa"));
+        repair_selected_commit(&mut view, &[]);
+        assert!(view.selected_commit.is_none());
+    }
+
+    fn wait_for_graph(
+        ctx: &mut Context,
+        target: &mut Offscreen,
+        app: &mut GitGApp,
+        mut done: impl FnMut(&RepoSession) -> bool,
+    ) {
+        for _ in 0..200 {
+            ctx.frame(target, app);
+            let ready = app
+                .repo
+                .as_ref()
+                .is_some_and(|session| !session.graph_loading && done(session));
+            if ready {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("graph condition not reached in time");
+    }
+
+    #[test]
+    fn offscreen_graph_shows_merge_history_and_selects_head() {
+        let dir = crate::git::test_support::repo_with_merge_graph();
+        let session = GitGApp::open_session(dir.path()).unwrap();
+        let mut app = GitGApp {
+            repo: Some(session),
+            view: ViewState::default(),
+        };
+        let mut target = test_target();
+        let mut ctx = Context::new(Theme::dark());
+
+        wait_for_graph(&mut ctx, &mut target, &mut app, |session| {
+            session.snapshot.is_some() && session.graph.len() == 3
+        });
+
+        let session = app.repo.as_ref().unwrap();
+        assert_eq!(session.graph.len(), 3);
+        let head_hash = session.graph[0].hash.clone();
+        assert_eq!(session.graph[0].parents.len(), 2);
+        assert!(matches!(
+            session.snapshot.as_ref().map(|snapshot| &snapshot.head),
+            Some(HeadState::Normal { oid, .. }) if oid == &head_hash
+        ));
+        assert_eq!(app.view.selected_commit.as_deref(), Some(head_hash.as_str()));
+
+        ctx.frame(&mut target, &mut app);
+        if let Some(session) = &app.repo {
+            session.handle.shutdown();
+        }
+    }
+
+    #[test]
+    fn offscreen_graph_unborn_shows_empty_placeholder() {
+        let dir = crate::git::test_support::repo_unborn();
+        let session = GitGApp::open_session(dir.path()).unwrap();
+        let mut app = GitGApp {
+            repo: Some(session),
+            view: ViewState::default(),
+        };
+        let mut target = test_target();
+        let mut ctx = Context::new(Theme::dark());
+
+        wait_for_graph(&mut ctx, &mut target, &mut app, |session| {
+            session.snapshot.is_some()
+        });
+        assert!(app.repo.as_ref().unwrap().graph.is_empty());
+        assert!(app.view.selected_commit.is_none());
+
+        ctx.frame(&mut target, &mut app);
+        if let Some(session) = &app.repo {
+            session.handle.shutdown();
+        }
+    }
+
+    #[test]
+    fn offscreen_graph_click_selects_second_row() {
+        let dir = crate::git::test_support::repo_with_merge_graph();
+        let session = GitGApp::open_session(dir.path()).unwrap();
+        let mut app = GitGApp {
+            repo: Some(session),
+            view: ViewState::default(),
+        };
+        let mut target = test_target();
+        let mut ctx = Context::new(Theme::dark());
+
+        wait_for_graph(&mut ctx, &mut target, &mut app, |session| {
+            session.snapshot.is_some() && session.graph.len() == 3
+        });
+        let second_hash = app.repo.as_ref().unwrap().graph[1].hash.clone();
+        assert_ne!(
+            app.repo.as_ref().unwrap().graph[0].hash,
+            second_hash
+        );
+
+        // 顶栏 38 + 分隔线 = 39；主区从 280 侧边栏 + 1 分隔线 = 281 之后开始。
+        // 表头 34 + 分隔线 = 35；第二行中心 = 39 + 35 + 30 + 15。
+        let x = 281.0 + 46.0 + 120.0;
+        let y = 39.0 + 34.0 + 1.0 + 30.0 + 15.0;
+        ctx.input.pointer = Some((x, y));
+        ctx.input.pressed = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pointer = Some((x, y));
+        ctx.input.released = true;
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.view.selected_commit.as_deref(), Some(second_hash.as_str()));
 
         if let Some(session) = &app.repo {
             session.handle.shutdown();
