@@ -944,8 +944,12 @@ pub struct GitGApp {
     pub last_focused: Option<bool>,
     /// 上次推送给 CPUI 的主题，以便仅在变化时应用。
     pub applied_theme: Option<ThemeMode>,
-    /// 最近一次评估缩放补偿时看到的显示缩放（scale_factor / zoom）。
-    pub last_view_key: Option<(i32, i32, i32, i32, Option<(i32, i32, i32)>)>,
+    /// 最近一次打印视图诊断时看到的窗口参数。
+    pub last_diag_key: Option<(i32, i32, i32, i32, Option<(i32, i32, i32)>)>,
+    /// 显式请求的界面缩放（--zoom / GITG_ZOOM）；None 表示 1.0。
+    pub requested_zoom: Option<f32>,
+    /// 是否已经调用过 set_zoom（保证只调一次）。
+    pub zoom_applied: bool,
 }
 
 impl GitGApp {
@@ -957,7 +961,10 @@ impl GitGApp {
             recent_path: Some(recent_path),
             ..Self::default()
         };
-        if let Some(argument) = std::env::args().nth(1) {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let env_zoom = std::env::var("GITG_ZOOM").ok();
+        app.requested_zoom = parse_zoom(&args, env_zoom.as_deref());
+        if let Some(argument) = first_positional_arg(&args) {
             let path = PathBuf::from(argument);
             if let Err(err) = app.open_repo(&path) {
                 app.view.toast = Some(Toast::error(err.user_message));
@@ -1658,39 +1665,65 @@ impl GitGApp {
     }
 }
 
-/// 设计稿的最小逻辑视口（与 main.rs 的 min_size 一致）。
-const MIN_VIEW_W: f32 = 900.0;
-const MIN_VIEW_H: f32 = 600.0;
+/// 解析界面缩放：命令行 `--zoom <f>` 优先，其次环境变量 `GITG_ZOOM`，都没有返回 None（按 1.0）。
+pub fn parse_zoom(args: &[String], env_value: Option<&str>) -> Option<f32> {
+    let mut from_args = None;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--zoom" && i + 1 < args.len() {
+            from_args = args[i + 1].parse::<f32>().ok();
+            break;
+        }
+        if let Some(rest) = args[i].strip_prefix("--zoom=") {
+            from_args = rest.parse::<f32>().ok();
+            break;
+        }
+        i += 1;
+    }
+    let raw = from_args.or_else(|| env_value.and_then(|v| v.trim().parse::<f32>().ok()));
+    raw.filter(|z| z.is_finite())
+        .map(|z| z.clamp(0.5, 3.0))
+}
 
-/// 根据显示缩放与逻辑视口判断是否需要补偿缩放；`display_scale` 不含 zoom。
-pub fn desired_zoom(
-    window_w: f32,
-    window_h: f32,
-    display_scale: f32,
-    zoom: f32,
-) -> Option<f32> {
-    if display_scale <= 1.0 {
-        return None;
+/// 去掉 `--zoom <f>` / `--zoom=<f>` 之后剩下的第一个非选项参数（仓库路径）。
+pub fn first_positional_arg(args: &[String]) -> Option<&str> {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--zoom" {
+            i += 2;
+            continue;
+        }
+        if a.starts_with("--zoom=") {
+            i += 1;
+            continue;
+        }
+        return Some(a);
     }
-    if window_w >= MIN_VIEW_W && window_h >= MIN_VIEW_H {
-        return None;
-    }
-    let target = (1.0 / display_scale).max(0.5);
-    if (zoom - target).abs() < 0.001 {
-        return None;
-    }
-    Some(target)
+    None
 }
 
 impl GitGApp {
-    /// 窗口逻辑尺寸超出显示器工作区时（典型是 WSLg/Weston 按整数 2× 上报缩放，
-    /// 1100×720 逻辑会变成 2200×1440 物理，超出屏幕被合成器裁掉，界面只剩左上角），
-    /// 把逻辑窗口缩到工作区内；若缩完仍小于最小设计视口，再把界面缩放补偿回物理尺寸。
-    /// Wayland 下 wl_output 的 scale 与显示器信息可能在首帧之后才到达，因此每次变化都重新评估。
-    fn compensate_small_viewport(&mut self, ui: &mut Ui<'_>) {
+    /// 应用显式请求的界面缩放（--zoom / GITG_ZOOM），只调用一次 set_zoom，保证幂等。
+    fn apply_requested_zoom(&mut self, ui: &mut Ui<'_>) {
+        if self.zoom_applied {
+            return;
+        }
+        self.zoom_applied = true;
+        if let Some(z) = self.requested_zoom
+            && (z - 1.0).abs() > 0.001
+        {
+            ui.set_zoom(z);
+            eprintln!("[gitg] requested_zoom={z:.2} -> set_zoom applied");
+        }
+    }
+
+    /// 视图参数变化时打印一行诊断日志，便于在宿主上确认 applied_zoom。
+    fn log_viewport(&mut self, ui: &mut Ui<'_>) {
         let (w, h) = ui.window_size();
+        let scale_factor = ui.scale_factor();
         let zoom = ui.zoom().max(0.01);
-        let display_scale = ui.scale_factor() / zoom;
+        let display_scale = scale_factor / zoom;
         let monitor = ui.window_monitor();
         let mon_key = monitor.map(|m| {
             (
@@ -1699,49 +1732,29 @@ impl GitGApp {
                 (m.scale * 100.0) as i32,
             )
         });
-        let key = (
+        let key: (i32, i32, i32, i32, Option<(i32, i32, i32)>) = (
             w.round() as i32,
             h.round() as i32,
-            (display_scale * 100.0) as i32,
-            zoom_key(zoom),
+            (scale_factor * 100.0) as i32,
+            (zoom * 100.0) as i32,
             mon_key,
         );
-        if self.last_view_key == Some(key) {
+        if self.last_diag_key == Some(key) {
             return;
         }
-        self.last_view_key = Some(key);
+        self.last_diag_key = Some(key);
         eprintln!(
-            "[gitg] window={w:.0}x{h:.0} display_scale={display_scale:.2} zoom={zoom:.2} monitor={mon_key:?}"
+            "[gitg] window={w:.0}x{h:.0} scale_factor={scale_factor:.2} display_scale={display_scale:.2} zoom={zoom:.2} applied_zoom={:.2} monitor={mon_key:?}",
+            self.requested_zoom.unwrap_or(1.0)
         );
-        if let Some(m) = monitor {
-            let max_w = (m.work_area.w - 8.0).max(MIN_VIEW_W);
-            let max_h = (m.work_area.h - 32.0).max(MIN_VIEW_H);
-            if w > max_w || h > max_h {
-                let (nw, nh) = (w.min(max_w), h.min(max_h));
-                eprintln!("[gitg] resize window to {nw:.0}x{nh:.0} (monitor work area {:.0}x{:.0})", m.work_area.w, m.work_area.h);
-                ui.set_window_size(nw, nh);
-                return;
-            }
-        }
-        match desired_zoom(w, h, display_scale, zoom) {
-            Some(applied_zoom) => {
-                eprintln!("[gitg] applied_zoom={applied_zoom:.2}");
-                ui.set_zoom(applied_zoom);
-            }
-            None => {}
-        }
     }
-}
-
-/// 把 zoom 量化成便于比较的整数键（0.01 精度）。
-fn zoom_key(zoom: f32) -> i32 {
-    (zoom * 100.0).round() as i32
 }
 
 impl App for GitGApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         self.apply_theme(ui);
-        self.compensate_small_viewport(ui);
+        self.apply_requested_zoom(ui);
+        self.log_viewport(ui);
         self.process_events();
         self.handle_dropped_files(ui);
 
@@ -2303,15 +2316,24 @@ mod tests {
     }
 
     #[test]
-    fn desired_zoom_covers_scale_and_boundary_cases() {
-        // scale=1 不补偿。
-        assert_eq!(desired_zoom(550.0, 360.0, 1.0, 1.0), None);
-        // scale=2 且逻辑视口 550×360 -> 补偿到 0.5。
-        assert_eq!(desired_zoom(550.0, 360.0, 2.0, 1.0), Some(0.5));
-        // scale=2 但逻辑视口已达阈值 -> 不补偿。
-        assert_eq!(desired_zoom(1100.0, 720.0, 2.0, 1.0), None);
-        // 补偿后 zoom=0.5、display_scale 仍=2、逻辑视口 1100×720 -> 不重复触发。
-        assert_eq!(desired_zoom(1100.0, 720.0, 2.0, 0.5), None);
+    fn parse_zoom_handles_flags_env_and_bounds() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // 命令行 --zoom 优先于环境变量。
+        assert_eq!(parse_zoom(&a(&["--zoom", "0.5", "/repo"]), Some("2")), Some(0.5));
+        // --zoom=0.75 形式。
+        assert_eq!(parse_zoom(&a(&["--zoom=0.75"]), None), Some(0.75));
+        // 只有环境变量。
+        assert_eq!(parse_zoom(&a(&["/repo"]), Some("0.5")), Some(0.5));
+        // 都没有 -> None（1.0）。
+        assert_eq!(parse_zoom(&a(&["/repo"]), None), None);
+        // 非法值忽略并回落 1.0；越界被夹到 [0.5, 3.0]。
+        assert_eq!(parse_zoom(&a(&["--zoom", "abc"]), None), None);
+        assert_eq!(parse_zoom(&[], Some("10")), Some(3.0));
+        assert_eq!(parse_zoom(&[], Some("0.1")), Some(0.5));
+        // 位置参数：跳过 --zoom 及其值。
+        assert_eq!(first_positional_arg(&a(&["--zoom", "0.5", "/repo"])), Some("/repo"));
+        assert_eq!(first_positional_arg(&a(&["/repo"])), Some("/repo"));
+        assert_eq!(first_positional_arg(&a(&["--zoom=0.5"])), None);
     }
 
     #[test]

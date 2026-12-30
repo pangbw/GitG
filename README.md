@@ -109,7 +109,7 @@ mise exec -- cargo clippy --all-targets
 
 ## 已知遗留 / 待办
 
-- 视口缩放补偿：WSLg 等把屏幕按整数 2× 上报的环境下，首帧后检测到 display_scale>1 且逻辑视口 < 900×600 会自动 set_zoom(1/display_scale) 兜底，启动日志里会打印 [gitg] window=… display_scale=… zoom=…；真实 Windows 125% 缩放（逻辑 2048×1152）不会触发，applied zoom 应为 1。
+- 界面缩放：默认 1.0。WSLg 等把屏幕按整数 2× 上报、且合成器只给 1100×720 可见窗的环境下，请显式传 `--zoom 0.5` 或设环境变量 `GITG_ZOOM=0.5`（只调用一次 set_zoom，幂等；宿主 exe 不设即 1.0）。启动日志会打印 [gitg] window=… scale_factor=… display_scale=… zoom=… applied_zoom=… monitor=…。
 - 符号字形（▷ / ◐ 等）目前是碰字体里存在的码位，后续应改为 cpui 图标组件；
 
 ## 目录结构
