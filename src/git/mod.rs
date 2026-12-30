@@ -6,9 +6,12 @@
 #![allow(dead_code)]
 
 pub mod engine;
+pub mod git2_engine;
 pub mod types;
 
 #[allow(unused_imports)]
 pub use engine::{GitEngine, GitError, GitErrorKind};
+#[allow(unused_imports)]
+pub use git2_engine::Git2Engine;
 #[allow(unused_imports)]
 pub use types::*;

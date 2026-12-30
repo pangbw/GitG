@@ -1,0 +1,1757 @@
+//! 基于 `git2` 的 [`GitEngine`] 实现。
+//!
+//! 当前阶段只实现只读路径，写操作与网络操作会返回
+//! [`GitErrorKind::Unsupported`]，留待后续任务补齐。
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use git2::{
+    BranchType, Delta, Diff, DiffFindOptions, DiffFlags, DiffFormat, DiffLineType, DiffOptions,
+    ErrorClass, ErrorCode, Oid, Repository, Sort, Status, StatusEntry, StatusOptions, Tree,
+};
+
+use super::engine::{GitEngine, GitError, GitErrorKind};
+use super::types::{
+    BranchInfo, Capabilities, Change, CommitDetail, CommitFile, DiffArea, DiffLine, DiffLineKind,
+    EntryKind, FileDiff, FileStatus, GraphRow, HeadState, Hunk, PullStrategy, PushOptions,
+    PushOutcome, RefBadge, RefKind, RepoOpState, Snapshot, SyncProgress, WorktreeInfo,
+};
+
+/// [`FileDiff`] 中保留的最大 diff 行数。
+const MAX_DIFF_LINES: usize = 20_000;
+/// 用于检测二进制文件而检查 NUL 的前导字节数。
+const BINARY_SNIFF_BYTES: usize = 8_000;
+
+pub struct Git2Engine {
+    repo: Repository,
+    workdir: PathBuf,
+}
+
+impl std::fmt::Debug for Git2Engine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Git2Engine")
+            .field("workdir", &self.workdir)
+            .finish()
+    }
+}
+
+impl Git2Engine {
+    fn relative_path(&self, path: &Path) -> PathBuf {
+        if path.is_absolute() {
+            path.strip_prefix(&self.workdir)
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|_| path.to_path_buf())
+        } else {
+            path.to_path_buf()
+        }
+    }
+
+    fn head_tree(&self) -> Result<Option<Tree<'_>>, GitError> {
+        match self.repo.head() {
+            Ok(head) => match head.peel_to_tree() {
+                Ok(tree) => Ok(Some(tree)),
+                Err(err)
+                    if matches!(err.code(), ErrorCode::UnbornBranch | ErrorCode::NotFound) =>
+                {
+                    Ok(None)
+                }
+                Err(err) => Err(git_error(err)),
+            },
+            Err(err) if matches!(err.code(), ErrorCode::UnbornBranch | ErrorCode::NotFound) => {
+                Ok(None)
+            }
+            Err(err) => Err(git_error(err)),
+        }
+    }
+
+    fn current_branch_name(&self) -> Option<String> {
+        let head = self.repo.head().ok()?;
+        if self.repo.head_detached().unwrap_or(false) || !head.is_branch() {
+            return None;
+        }
+        head.shorthand().map(str::to_string)
+    }
+
+    fn ahead_behind_for(&self, branch: &str, local_oid: Oid) -> Option<(Option<usize>, Option<usize>)> {
+        let local = self.repo.find_branch(branch, BranchType::Local).ok()?;
+        let upstream = local.upstream().ok()?;
+        let upstream_oid = upstream.get().target()?;
+        let (ahead, behind) = self
+            .repo
+            .graph_ahead_behind(local_oid, upstream_oid)
+            .ok()?;
+        Some((Some(ahead), Some(behind)))
+    }
+
+    fn head_state(&self) -> Result<HeadState, GitError> {
+        let head = match self.repo.head() {
+            Ok(head) => head,
+            Err(err) if matches!(err.code(), ErrorCode::UnbornBranch | ErrorCode::NotFound) => {
+                return Ok(HeadState::Unborn);
+            }
+            Err(err) => return Err(git_error(err)),
+        };
+        let oid = match head.target() {
+            Some(oid) => oid,
+            None => head.peel_to_commit().map_err(git_error)?.id(),
+        };
+        let detached = self.repo.head_detached().map_err(git_error)? || !head.is_branch();
+        if detached {
+            return Ok(HeadState::Detached {
+                oid: oid.to_string(),
+            });
+        }
+        let branch = head.shorthand().unwrap_or("HEAD").to_string();
+        let (ahead, behind) = self
+            .ahead_behind_for(&branch, oid)
+            .unwrap_or((None, None));
+        Ok(HeadState::Normal {
+            branch,
+            oid: oid.to_string(),
+            ahead,
+            behind,
+        })
+    }
+
+    fn diff_staged(&self, rel: &Path) -> Result<FileDiff, GitError> {
+        let head_tree = self.head_tree()?;
+        let index = self.repo.index().map_err(git_error)?;
+
+        let mut opts = DiffOptions::new();
+        opts.include_typechange(true).update_index(false);
+        let mut diff = self
+            .repo
+            .diff_tree_to_index(head_tree.as_ref(), Some(&index), Some(&mut opts))
+            .map_err(git_error)?;
+        find_renames(&mut diff, false)?;
+
+        let workdir_nul = file_has_nul(&self.workdir.join(rel));
+        if let Some(file_diff) = collect_file_diff(&diff, rel, workdir_nul)? {
+            return Ok(file_diff);
+        }
+
+        let in_index = index.get_path(rel, 0).is_some();
+        let in_head = head_tree
+            .as_ref()
+            .is_some_and(|tree| tree.get_path(rel).is_ok());
+        if in_index || in_head || self.workdir.join(rel).exists() {
+            Ok(empty_file_diff())
+        } else {
+            Err(path_not_found(&self.workdir.join(rel)))
+        }
+    }
+
+    fn diff_unstaged(&self, rel: &Path) -> Result<FileDiff, GitError> {
+        let index = self.repo.index().map_err(git_error)?;
+        let in_index = index.get_path(rel, 0).is_some();
+        let workdir_path = self.workdir.join(rel);
+
+        if !in_index && workdir_path.exists() {
+            return untracked_diff(&workdir_path);
+        }
+
+        let mut opts = DiffOptions::new();
+        opts.include_typechange(true)
+            .include_untracked(true)
+            .recurse_untracked_dirs(true)
+            .update_index(false);
+        let mut diff = self
+            .repo
+            .diff_index_to_workdir(Some(&index), Some(&mut opts))
+            .map_err(git_error)?;
+        find_renames(&mut diff, true)?;
+
+        let workdir_nul = file_has_nul(&workdir_path);
+        if let Some(file_diff) = collect_file_diff(&diff, rel, workdir_nul)? {
+            return Ok(file_diff);
+        }
+
+        if workdir_path.exists() || in_index {
+            Ok(empty_file_diff())
+        } else {
+            Err(path_not_found(&workdir_path))
+        }
+    }
+
+    fn diff_conflict(&self, rel: &Path) -> Result<FileDiff, GitError> {
+        let full_path = self.workdir.join(rel);
+        let bytes = fs::read(&full_path).map_err(|err| io_error(&full_path, err))?;
+        if has_nul_in_prefix(&bytes) {
+            return Ok(FileDiff {
+                old_path: None,
+                binary: true,
+                truncated: false,
+                additions: 0,
+                deletions: 0,
+                hunks: Vec::new(),
+            });
+        }
+
+        let text = String::from_utf8_lossy(&bytes);
+        let raw_lines: Vec<&str> = text.lines().collect();
+        let has_markers = raw_lines.iter().any(|line| line.starts_with("<<<<<<<"))
+            && raw_lines.iter().any(|line| line.starts_with("======="))
+            && raw_lines.iter().any(|line| line.starts_with(">>>>>>>"));
+        if !has_markers {
+            return self.diff_unstaged(rel);
+        }
+
+        let mut section = ConflictSection::Normal;
+        let mut old_no: u32 = 1;
+        let mut new_no: u32 = 1;
+        let mut lines: Vec<DiffLine> = Vec::new();
+        let mut additions: u32 = 0;
+        let mut deletions: u32 = 0;
+        let mut truncated = false;
+
+        for raw in &raw_lines {
+            let kind = if raw.starts_with("<<<<<<<") {
+                section = ConflictSection::Ours;
+                DiffLineKind::Context
+            } else if raw.starts_with("=======") && section == ConflictSection::Ours {
+                section = ConflictSection::Theirs;
+                DiffLineKind::Context
+            } else if raw.starts_with(">>>>>>>") && section == ConflictSection::Theirs {
+                section = ConflictSection::Normal;
+                DiffLineKind::Context
+            } else {
+                match section {
+                    ConflictSection::Normal => DiffLineKind::Context,
+                    ConflictSection::Ours => DiffLineKind::Del,
+                    ConflictSection::Theirs => DiffLineKind::Add,
+                }
+            };
+
+            let (old_lineno, new_lineno) = match kind {
+                DiffLineKind::Context => {
+                    let pair = (Some(old_no), Some(new_no));
+                    old_no = old_no.saturating_add(1);
+                    new_no = new_no.saturating_add(1);
+                    pair
+                }
+                DiffLineKind::Del => {
+                    let old = Some(old_no);
+                    old_no = old_no.saturating_add(1);
+                    deletions = deletions.saturating_add(1);
+                    (old, None)
+                }
+                DiffLineKind::Add => {
+                    let new = Some(new_no);
+                    new_no = new_no.saturating_add(1);
+                    additions = additions.saturating_add(1);
+                    (None, new)
+                }
+            };
+
+            if lines.len() < MAX_DIFF_LINES {
+                lines.push(DiffLine {
+                    kind,
+                    old_lineno,
+                    new_lineno,
+                    content: (*raw).to_string(),
+                });
+            } else {
+                truncated = true;
+            }
+        }
+
+        let hunks = if lines.is_empty() {
+            Vec::new()
+        } else {
+            let old_lines = old_no.saturating_sub(1);
+            let new_lines = new_no.saturating_sub(1);
+            vec![Hunk {
+                old_start: 1,
+                old_lines,
+                new_start: 1,
+                new_lines,
+                header: format!("@@ -1,{old_lines} +1,{new_lines} @@"),
+                lines,
+            }]
+        };
+
+        Ok(FileDiff {
+            old_path: None,
+            binary: false,
+            truncated,
+            additions,
+            deletions,
+            hunks,
+        })
+    }
+
+    fn ref_badges(&self) -> Result<HashMap<Oid, Vec<RefBadge>>, GitError> {
+        let mut map: HashMap<Oid, Vec<RefBadge>> = HashMap::new();
+        let references = self.repo.references().map_err(git_error)?;
+        for reference in references {
+            let reference = reference.map_err(git_error)?;
+            let name = match reference.name() {
+                Some(name) => name.to_string(),
+                None => continue,
+            };
+            let shorthand = reference.shorthand().unwrap_or("").to_string();
+            if shorthand.is_empty() {
+                continue;
+            }
+
+            if name.starts_with("refs/heads/") {
+                if let Some(oid) = reference.target() {
+                    map.entry(oid).or_default().push(RefBadge {
+                        name: shorthand,
+                        kind: RefKind::LocalBranch,
+                    });
+                }
+            } else if name.starts_with("refs/remotes/") {
+                if shorthand.ends_with("/HEAD") {
+                    continue;
+                }
+                if let Some(oid) = reference.target() {
+                    map.entry(oid).or_default().push(RefBadge {
+                        name: shorthand,
+                        kind: RefKind::Remote,
+                    });
+                }
+            } else if name.starts_with("refs/tags/") {
+                let oid = reference
+                    .peel_to_commit()
+                    .ok()
+                    .map(|commit| commit.id())
+                    .or_else(|| reference.target_peel())
+                    .or_else(|| reference.target());
+                if let Some(oid) = oid {
+                    map.entry(oid).or_default().push(RefBadge {
+                        name: format!("#{shorthand}"),
+                        kind: RefKind::Tag,
+                    });
+                }
+            }
+        }
+        Ok(map)
+    }
+}
+
+impl GitEngine for Git2Engine {
+    fn open(path: &Path) -> Result<Self, GitError> {
+        let repo = Repository::open(path).map_err(|err| GitError {
+            kind: GitErrorKind::NotARepo,
+            user_message: format!("not a Git repository: {} ({})", path.display(), err.message()),
+        })?;
+        let workdir = repo
+            .workdir()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| repo.path().to_path_buf());
+        Ok(Self { repo, workdir })
+    }
+
+    fn snapshot(&mut self) -> Result<Snapshot, GitError> {
+        let head = self.head_state()?;
+
+        let mut opts = StatusOptions::new();
+        opts.include_untracked(true)
+            .recurse_untracked_dirs(true)
+            .include_ignored(false)
+            .renames_head_to_index(true)
+            .renames_index_to_workdir(true)
+            .include_unmodified(false)
+            .exclude_submodules(true);
+
+        let statuses = self.repo.statuses(Some(&mut opts)).map_err(git_error)?;
+        let mut entries = Vec::new();
+        for entry in statuses.iter() {
+            let status = entry.status();
+            let path = match status_entry_path(&entry) {
+                Some(path) => path,
+                None => continue,
+            };
+
+            if status.contains(Status::CONFLICTED) {
+                entries.push(FileStatus {
+                    path,
+                    staged: None,
+                    unstaged: None,
+                    conflict: true,
+                });
+                continue;
+            }
+
+            let staged = staged_change(status, entry.head_to_index());
+            let unstaged = unstaged_change(status, entry.index_to_workdir());
+            if staged.is_none() && unstaged.is_none() {
+                continue;
+            }
+            entries.push(FileStatus {
+                path,
+                staged,
+                unstaged,
+                conflict: false,
+            });
+        }
+
+        Ok(Snapshot { head, entries })
+    }
+
+    fn diff(&mut self, path: &Path, area: DiffArea) -> Result<FileDiff, GitError> {
+        let rel = self.relative_path(path);
+        match area {
+            DiffArea::Staged => self.diff_staged(&rel),
+            DiffArea::Unstaged => self.diff_unstaged(&rel),
+            DiffArea::Conflict => self.diff_conflict(&rel),
+        }
+    }
+
+    fn stage(&mut self, _path: &Path) -> Result<(), GitError> {
+        Err(unsupported("stage"))
+    }
+
+    fn unstage(&mut self, _path: &Path) -> Result<(), GitError> {
+        Err(unsupported("unstage"))
+    }
+
+    fn stage_all(&mut self) -> Result<(), GitError> {
+        Err(unsupported("stage_all"))
+    }
+
+    fn unstage_all(&mut self) -> Result<(), GitError> {
+        Err(unsupported("unstage_all"))
+    }
+
+    fn commit(&mut self, _message: &str) -> Result<String, GitError> {
+        Err(unsupported("commit"))
+    }
+
+    fn graph(&mut self, limit: usize) -> Result<Vec<GraphRow>, GitError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let head = match self.repo.head() {
+            Ok(head) => head,
+            Err(err) if matches!(err.code(), ErrorCode::UnbornBranch | ErrorCode::NotFound) => {
+                return Ok(Vec::new());
+            }
+            Err(err) => return Err(git_error(err)),
+        };
+        let head_oid = match head.target() {
+            Some(oid) => oid,
+            None => head.peel_to_commit().map_err(git_error)?.id(),
+        };
+
+        let mut badges = self.ref_badges()?;
+        let head_badge = RefBadge {
+            name: "HEAD".to_string(),
+            kind: RefKind::Head,
+        };
+        match badges.get_mut(&head_oid) {
+            Some(list) => list.insert(0, head_badge),
+            None => {
+                badges.insert(head_oid, vec![head_badge]);
+            }
+        }
+
+        let mut walk = self.repo.revwalk().map_err(git_error)?;
+        walk.set_sorting(Sort::TOPOLOGICAL | Sort::TIME)
+            .map_err(git_error)?;
+        walk.push(head_oid).map_err(git_error)?;
+
+        let mut rows = Vec::new();
+        for oid in walk.take(limit) {
+            let oid = oid.map_err(git_error)?;
+            let commit = self.repo.find_commit(oid).map_err(git_error)?;
+            let subject = commit.summary().unwrap_or("").to_string();
+            let author = commit.author().name().unwrap_or("").to_string();
+            let parents = commit.parent_ids().map(|parent| parent.to_string()).collect();
+            let refs = badges.remove(&oid).unwrap_or_default();
+            rows.push(GraphRow {
+                hash: oid.to_string(),
+                subject,
+                author,
+                time: commit.time().seconds(),
+                parents,
+                refs,
+                lane: 0,
+                edges: Vec::new(),
+            });
+        }
+        Ok(rows)
+    }
+
+    fn commit_detail(&mut self, oid: &str) -> Result<CommitDetail, GitError> {
+        let oid = parse_oid(oid)?;
+        let commit = self.repo.find_commit(oid).map_err(git_error)?;
+        let old_tree = if commit.parent_count() > 0 {
+            Some(
+                commit
+                    .parent(0)
+                    .map_err(git_error)?
+                    .tree()
+                    .map_err(git_error)?,
+            )
+        } else {
+            None
+        };
+        let new_tree = commit.tree().map_err(git_error)?;
+
+        let mut opts = DiffOptions::new();
+        opts.include_typechange(true);
+        let mut diff = self
+            .repo
+            .diff_tree_to_tree(old_tree.as_ref(), Some(&new_tree), Some(&mut opts))
+            .map_err(git_error)?;
+        find_renames(&mut diff, false)?;
+
+        let mut counts: HashMap<PathBuf, (u32, u32)> = HashMap::new();
+        diff.print(DiffFormat::Patch, |delta, _hunk, line| {
+            let path = match delta_display_path(&delta) {
+                Some(path) => path,
+                None => return true,
+            };
+            match line.origin_value() {
+                DiffLineType::Addition => {
+                    let entry = counts.entry(path).or_insert((0, 0));
+                    entry.0 = entry.0.saturating_add(1);
+                }
+                DiffLineType::Deletion => {
+                    let entry = counts.entry(path).or_insert((0, 0));
+                    entry.1 = entry.1.saturating_add(1);
+                }
+                _ => {}
+            }
+            true
+        })
+        .map_err(git_error)?;
+
+        let mut files = Vec::new();
+        let mut total_additions: u32 = 0;
+        let mut total_deletions: u32 = 0;
+        for delta in diff.deltas() {
+            let kind = match delta.status() {
+                Delta::Added => EntryKind::New,
+                Delta::Deleted => EntryKind::Deleted,
+                Delta::Modified => EntryKind::Modified,
+                Delta::Renamed | Delta::Copied => EntryKind::Renamed,
+                Delta::Typechange => EntryKind::Typechange,
+                Delta::Conflicted => EntryKind::Modified,
+                _ => continue,
+            };
+            let path = match delta_display_path(&delta) {
+                Some(path) => path,
+                None => continue,
+            };
+            let old_path = if matches!(delta.status(), Delta::Renamed | Delta::Copied) {
+                delta.old_file().path().map(Path::to_path_buf)
+            } else {
+                None
+            };
+            let (additions, deletions) = counts.get(&path).copied().unwrap_or((0, 0));
+            total_additions = total_additions.saturating_add(additions);
+            total_deletions = total_deletions.saturating_add(deletions);
+            files.push(CommitFile {
+                path,
+                kind,
+                old_path,
+                additions,
+                deletions,
+            });
+        }
+
+        let author = commit.author();
+        Ok(CommitDetail {
+            hash: commit.id().to_string(),
+            subject: commit.summary().unwrap_or("").to_string(),
+            body: commit.body().unwrap_or("").to_string(),
+            author: author.name().unwrap_or("").to_string(),
+            email: author.email().unwrap_or("").to_string(),
+            time: commit.time().seconds(),
+            parents: commit.parent_ids().map(|parent| parent.to_string()).collect(),
+            files,
+            additions: total_additions,
+            deletions: total_deletions,
+        })
+    }
+
+    fn commit_diff(&mut self, oid: &str, path: &Path) -> Result<FileDiff, GitError> {
+        let oid = parse_oid(oid)?;
+        let commit = self.repo.find_commit(oid).map_err(git_error)?;
+        let old_tree = if commit.parent_count() > 0 {
+            Some(
+                commit
+                    .parent(0)
+                    .map_err(git_error)?
+                    .tree()
+                    .map_err(git_error)?,
+            )
+        } else {
+            None
+        };
+        let new_tree = commit.tree().map_err(git_error)?;
+        let rel = self.relative_path(path);
+
+        let mut opts = DiffOptions::new();
+        opts.include_typechange(true);
+        let mut diff = self
+            .repo
+            .diff_tree_to_tree(old_tree.as_ref(), Some(&new_tree), Some(&mut opts))
+            .map_err(git_error)?;
+        find_renames(&mut diff, false)?;
+
+        if let Some(file_diff) = collect_file_diff(&diff, &rel, false)? {
+            return Ok(file_diff);
+        }
+
+        let in_new = new_tree.get_path(&rel).is_ok();
+        let in_old = old_tree
+            .as_ref()
+            .is_some_and(|tree| tree.get_path(&rel).is_ok());
+        if in_new || in_old {
+            Ok(empty_file_diff())
+        } else {
+            Err(path_not_found(&rel))
+        }
+    }
+
+    fn branches(&mut self) -> Result<Vec<BranchInfo>, GitError> {
+        let mut result = Vec::new();
+
+        let local_branches = self
+            .repo
+            .branches(Some(BranchType::Local))
+            .map_err(git_error)?;
+        for item in local_branches {
+            let (branch, _) = item.map_err(git_error)?;
+            let name = branch.name().map_err(git_error)?.unwrap_or("").to_string();
+            if name.is_empty() {
+                continue;
+            }
+            let oid = branch.get().target();
+            let is_current = branch.is_head();
+            let upstream_branch = branch.upstream().ok();
+            let upstream = upstream_branch
+                .as_ref()
+                .and_then(|branch| branch.name().ok().flatten().map(str::to_string));
+            let (ahead, behind) = match (
+                oid,
+                upstream_branch.as_ref().and_then(|branch| branch.get().target()),
+            ) {
+                (Some(local_oid), Some(upstream_oid)) => {
+                    match self.repo.graph_ahead_behind(local_oid, upstream_oid) {
+                        Ok((ahead, behind)) => (Some(ahead), Some(behind)),
+                        Err(_) => (None, None),
+                    }
+                }
+                _ => (None, None),
+            };
+            result.push(BranchInfo {
+                name,
+                is_current,
+                is_remote: false,
+                upstream,
+                ahead,
+                behind,
+                oid: oid.map(|oid| oid.to_string()).unwrap_or_default(),
+            });
+        }
+
+        let remote_branches = self
+            .repo
+            .branches(Some(BranchType::Remote))
+            .map_err(git_error)?;
+        for item in remote_branches {
+            let (branch, _) = item.map_err(git_error)?;
+            let name = branch.name().map_err(git_error)?.unwrap_or("").to_string();
+            if name.is_empty() || name.ends_with("/HEAD") {
+                continue;
+            }
+            let oid = branch.get().target();
+            result.push(BranchInfo {
+                name,
+                is_current: false,
+                is_remote: true,
+                upstream: None,
+                ahead: None,
+                behind: None,
+                oid: oid.map(|oid| oid.to_string()).unwrap_or_default(),
+            });
+        }
+
+        Ok(result)
+    }
+
+    fn worktrees(&mut self) -> Result<Vec<WorktreeInfo>, GitError> {
+        let mut result = Vec::new();
+        let main_path = self.workdir.clone();
+        let main_name = main_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("main")
+            .to_string();
+        result.push(WorktreeInfo {
+            name: main_name,
+            branch: self.current_branch_name(),
+            path: main_path.clone(),
+            is_current: true,
+            is_main: true,
+        });
+
+        let names = match self.repo.worktrees() {
+            Ok(names) => names,
+            Err(_) => return Ok(result),
+        };
+        for name in names.iter() {
+            let name = match name {
+                Some(name) => name,
+                None => continue,
+            };
+            let worktree = match self.repo.find_worktree(name) {
+                Ok(worktree) => worktree,
+                Err(_) => continue,
+            };
+            let path = worktree.path().to_path_buf();
+            if path == main_path {
+                continue;
+            }
+            let branch = Repository::open(&path).ok().and_then(|repo| {
+                let head = repo.head().ok()?;
+                if repo.head_detached().unwrap_or(false) || !head.is_branch() {
+                    None
+                } else {
+                    head.shorthand().map(str::to_string)
+                }
+            });
+            result.push(WorktreeInfo {
+                name: worktree.name().unwrap_or(name).to_string(),
+                branch,
+                is_current: path == self.workdir,
+                path,
+                is_main: false,
+            });
+        }
+
+        Ok(result)
+    }
+
+    fn op_state(&mut self) -> Result<RepoOpState, GitError> {
+        let git_dir = self.repo.path();
+
+        if git_dir.join("MERGE_HEAD").is_file() {
+            let target = self.current_branch_name().unwrap_or_else(|| "HEAD".to_string());
+            return Ok(RepoOpState::Merging {
+                source: merge_source(git_dir),
+                target,
+            });
+        }
+
+        for dir_name in ["rebase-merge", "rebase-apply"] {
+            let dir = git_dir.join(dir_name);
+            if dir.is_dir() {
+                let source = read_trimmed(dir.join("head-name"))
+                    .map(|name| {
+                        name.strip_prefix("refs/heads/")
+                            .unwrap_or(&name)
+                            .to_string()
+                    })
+                    .unwrap_or_else(|| "HEAD".to_string());
+                let target = read_trimmed(dir.join("onto"))
+                    .map(|oid| short_hash(&oid))
+                    .unwrap_or_else(|| "HEAD".to_string());
+                return Ok(RepoOpState::Rebasing { source, target });
+            }
+        }
+
+        Ok(RepoOpState::None)
+    }
+
+    fn checkout_branch(&mut self, _branch: &str) -> Result<(), GitError> {
+        Err(unsupported("checkout_branch"))
+    }
+
+    fn fetch(
+        &mut self,
+        _remote: Option<&str>,
+        _progress: &mut dyn FnMut(SyncProgress),
+    ) -> Result<(), GitError> {
+        Err(unsupported("fetch"))
+    }
+
+    fn pull(
+        &mut self,
+        _strategy: PullStrategy,
+        _progress: &mut dyn FnMut(SyncProgress),
+    ) -> Result<(), GitError> {
+        Err(unsupported("pull"))
+    }
+
+    fn push(
+        &mut self,
+        _opts: PushOptions,
+        _progress: &mut dyn FnMut(SyncProgress),
+    ) -> Result<PushOutcome, GitError> {
+        Err(unsupported("push"))
+    }
+
+    fn merge(&mut self, _branch: &str) -> Result<(), GitError> {
+        Err(unsupported("merge"))
+    }
+
+    fn rebase(&mut self, _onto: &str) -> Result<(), GitError> {
+        Err(unsupported("rebase"))
+    }
+
+    fn continue_op(&mut self) -> Result<(), GitError> {
+        Err(unsupported("continue_op"))
+    }
+
+    fn abort_op(&mut self) -> Result<(), GitError> {
+        Err(unsupported("abort_op"))
+    }
+
+    fn capabilities(&mut self) -> Capabilities {
+        let git_cli_version = Command::new("git")
+            .arg("--version")
+            .output()
+            .ok()
+            .and_then(|output| {
+                if !output.status.success() {
+                    return None;
+                }
+                let text = String::from_utf8_lossy(&output.stdout);
+                let line = text.lines().next()?.trim();
+                if line.is_empty() {
+                    return None;
+                }
+                Some(
+                    line.strip_prefix("git version ")
+                        .unwrap_or(line)
+                        .to_string(),
+                )
+            });
+        Capabilities {
+            git_cli_version,
+            hooks_supported: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConflictSection {
+    Normal,
+    Ours,
+    Theirs,
+}
+
+fn git_error(err: git2::Error) -> GitError {
+    let kind = match err.code() {
+        ErrorCode::NotFound => GitErrorKind::NotFound,
+        ErrorCode::Auth => GitErrorKind::Auth,
+        ErrorCode::Conflict | ErrorCode::MergeConflict | ErrorCode::Unmerged => {
+            GitErrorKind::Conflict
+        }
+        ErrorCode::NotFastForward => GitErrorKind::NonFastForward,
+        ErrorCode::BareRepo => GitErrorKind::NotARepo,
+        _ => match err.class() {
+            ErrorClass::Net | ErrorClass::Ssl | ErrorClass::Http | ErrorClass::Ssh => {
+                GitErrorKind::Network
+            }
+            ErrorClass::Os | ErrorClass::Filesystem => GitErrorKind::Io,
+            _ => GitErrorKind::Other,
+        },
+    };
+    GitError {
+        kind,
+        user_message: err.message().to_string(),
+    }
+}
+
+fn io_error(path: &Path, err: std::io::Error) -> GitError {
+    let kind = if err.kind() == std::io::ErrorKind::NotFound {
+        GitErrorKind::NotFound
+    } else {
+        GitErrorKind::Io
+    };
+    GitError {
+        kind,
+        user_message: format!("{}: {err}", path.display()),
+    }
+}
+
+fn path_not_found(path: &Path) -> GitError {
+    GitError {
+        kind: GitErrorKind::NotFound,
+        user_message: format!("path not found: {}", path.display()),
+    }
+}
+
+fn unsupported(operation: &str) -> GitError {
+    GitError {
+        kind: GitErrorKind::Unsupported,
+        user_message: format!("{operation} is not supported yet"),
+    }
+}
+
+fn parse_oid(oid: &str) -> Result<Oid, GitError> {
+    Oid::from_str(oid).map_err(|err| GitError {
+        kind: GitErrorKind::NotFound,
+        user_message: format!("invalid commit id '{oid}': {err}"),
+    })
+}
+
+fn empty_file_diff() -> FileDiff {
+    FileDiff {
+        old_path: None,
+        binary: false,
+        truncated: false,
+        additions: 0,
+        deletions: 0,
+        hunks: Vec::new(),
+    }
+}
+
+fn find_renames(diff: &mut Diff<'_>, for_untracked: bool) -> Result<(), GitError> {
+    let mut find = DiffFindOptions::new();
+    find.renames(true);
+    if for_untracked {
+        find.for_untracked(true);
+    }
+    diff.find_similar(Some(&mut find)).map_err(git_error)?;
+    Ok(())
+}
+
+fn status_entry_path(entry: &StatusEntry<'_>) -> Option<PathBuf> {
+    let status = entry.status();
+    if status.contains(Status::INDEX_RENAMED) {
+        if let Some(path) = entry
+            .head_to_index()
+            .and_then(|delta| delta.new_file().path().map(Path::to_path_buf))
+        {
+            return Some(path);
+        }
+    }
+    if status.contains(Status::WT_RENAMED) {
+        if let Some(path) = entry
+            .index_to_workdir()
+            .and_then(|delta| delta.new_file().path().map(Path::to_path_buf))
+        {
+            return Some(path);
+        }
+    }
+    entry
+        .path()
+        .map(PathBuf::from)
+        .or_else(|| {
+            entry
+                .head_to_index()
+                .and_then(|delta| delta_display_path(&delta))
+        })
+        .or_else(|| {
+            entry
+                .index_to_workdir()
+                .and_then(|delta| delta_display_path(&delta))
+        })
+}
+
+fn staged_change(status: Status, delta: Option<git2::DiffDelta<'_>>) -> Option<Change> {
+    let old_path = delta.and_then(|delta| delta.old_file().path().map(Path::to_path_buf));
+    if status.contains(Status::INDEX_NEW) {
+        Some(Change {
+            kind: EntryKind::New,
+            old_path: None,
+        })
+    } else if status.contains(Status::INDEX_MODIFIED) {
+        Some(Change {
+            kind: EntryKind::Modified,
+            old_path: None,
+        })
+    } else if status.contains(Status::INDEX_DELETED) {
+        Some(Change {
+            kind: EntryKind::Deleted,
+            old_path: None,
+        })
+    } else if status.contains(Status::INDEX_RENAMED) {
+        Some(Change {
+            kind: EntryKind::Renamed,
+            old_path,
+        })
+    } else if status.contains(Status::INDEX_TYPECHANGE) {
+        Some(Change {
+            kind: EntryKind::Typechange,
+            old_path: None,
+        })
+    } else {
+        None
+    }
+}
+
+fn unstaged_change(status: Status, delta: Option<git2::DiffDelta<'_>>) -> Option<Change> {
+    let old_path = delta.and_then(|delta| delta.old_file().path().map(Path::to_path_buf));
+    if status.contains(Status::WT_NEW) {
+        Some(Change {
+            kind: EntryKind::New,
+            old_path: None,
+        })
+    } else if status.contains(Status::WT_MODIFIED) {
+        Some(Change {
+            kind: EntryKind::Modified,
+            old_path: None,
+        })
+    } else if status.contains(Status::WT_DELETED) {
+        Some(Change {
+            kind: EntryKind::Deleted,
+            old_path: None,
+        })
+    } else if status.contains(Status::WT_RENAMED) {
+        Some(Change {
+            kind: EntryKind::Renamed,
+            old_path,
+        })
+    } else if status.contains(Status::WT_TYPECHANGE) {
+        Some(Change {
+            kind: EntryKind::Typechange,
+            old_path: None,
+        })
+    } else {
+        None
+    }
+}
+
+fn delta_display_path(delta: &git2::DiffDelta<'_>) -> Option<PathBuf> {
+    delta
+        .new_file()
+        .path()
+        .or_else(|| delta.old_file().path())
+        .map(Path::to_path_buf)
+}
+
+fn collect_file_diff(
+    diff: &Diff<'_>,
+    rel: &Path,
+    workdir_nul: bool,
+) -> Result<Option<FileDiff>, GitError> {
+    let mut found = false;
+    let mut target_old_path: Option<PathBuf> = None;
+    let mut target_binary = false;
+
+    for delta in diff.deltas() {
+        let new_path = delta.new_file().path().map(Path::to_path_buf);
+        let old_path = delta.old_file().path().map(Path::to_path_buf);
+        let matches = new_path.as_deref() == Some(rel) || old_path.as_deref() == Some(rel);
+        if matches {
+            found = true;
+            if matches!(delta.status(), Delta::Renamed | Delta::Copied) {
+                target_old_path = old_path;
+            }
+            target_binary = delta.flags().contains(DiffFlags::BINARY);
+            break;
+        }
+    }
+
+    if !found {
+        return Ok(None);
+    }
+
+    if target_binary || workdir_nul {
+        return Ok(Some(FileDiff {
+            old_path: target_old_path,
+            binary: true,
+            truncated: false,
+            additions: 0,
+            deletions: 0,
+            hunks: Vec::new(),
+        }));
+    }
+
+    let mut hunks: Vec<Hunk> = Vec::new();
+    let mut additions: u32 = 0;
+    let mut deletions: u32 = 0;
+    let mut truncated = false;
+    let mut stored: usize = 0;
+    let mut current_hunk: Option<usize> = None;
+
+    diff.print(DiffFormat::Patch, |delta, hunk, line| {
+        let matches =
+            delta.new_file().path() == Some(rel) || delta.old_file().path() == Some(rel);
+        if !matches {
+            return true;
+        }
+
+        match line.origin_value() {
+            DiffLineType::HunkHeader => {
+                if stored < MAX_DIFF_LINES {
+                    if let Some(hunk) = hunk {
+                        hunks.push(Hunk {
+                            old_start: hunk.old_start(),
+                            old_lines: hunk.old_lines(),
+                            new_start: hunk.new_start(),
+                            new_lines: hunk.new_lines(),
+                            header: clean_line(hunk.header()),
+                            lines: Vec::new(),
+                        });
+                        current_hunk = Some(hunks.len().saturating_sub(1));
+                    }
+                } else {
+                    truncated = true;
+                    current_hunk = None;
+                }
+            }
+            DiffLineType::Context | DiffLineType::Addition | DiffLineType::Deletion => {
+                let kind = match line.origin_value() {
+                    DiffLineType::Addition => {
+                        additions = additions.saturating_add(1);
+                        DiffLineKind::Add
+                    }
+                    DiffLineType::Deletion => {
+                        deletions = deletions.saturating_add(1);
+                        DiffLineKind::Del
+                    }
+                    _ => DiffLineKind::Context,
+                };
+
+                if stored < MAX_DIFF_LINES {
+                    if let Some(index) = current_hunk {
+                        if let Some(target) = hunks.get_mut(index) {
+                            target.lines.push(DiffLine {
+                                kind,
+                                old_lineno: line.old_lineno(),
+                                new_lineno: line.new_lineno(),
+                                content: clean_line(line.content()),
+                            });
+                            stored += 1;
+                        }
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            _ => {}
+        }
+        true
+    })
+    .map_err(git_error)?;
+
+    Ok(Some(FileDiff {
+        old_path: target_old_path,
+        binary: false,
+        truncated,
+        additions,
+        deletions,
+        hunks,
+    }))
+}
+
+fn untracked_diff(path: &Path) -> Result<FileDiff, GitError> {
+    let bytes = fs::read(path).map_err(|err| io_error(path, err))?;
+    if has_nul_in_prefix(&bytes) {
+        return Ok(FileDiff {
+            old_path: None,
+            binary: true,
+            truncated: false,
+            additions: 0,
+            deletions: 0,
+            hunks: Vec::new(),
+        });
+    }
+
+    let text = String::from_utf8_lossy(&bytes);
+    let all_lines: Vec<&str> = text.lines().collect();
+    let total = all_lines.len();
+    let additions = u32::try_from(total).unwrap_or(u32::MAX);
+    let truncated = total > MAX_DIFF_LINES;
+    let kept = total.min(MAX_DIFF_LINES);
+
+    let lines: Vec<DiffLine> = all_lines
+        .iter()
+        .take(kept)
+        .enumerate()
+        .map(|(index, content)| DiffLine {
+            kind: DiffLineKind::Add,
+            old_lineno: None,
+            new_lineno: Some(u32::try_from(index + 1).unwrap_or(u32::MAX)),
+            content: (*content).to_string(),
+        })
+        .collect();
+
+    let hunks = if total == 0 {
+        Vec::new()
+    } else {
+        vec![Hunk {
+            old_start: 0,
+            old_lines: 0,
+            new_start: 1,
+            new_lines: additions,
+            header: format!("@@ -0,0 +1,{additions} @@"),
+            lines,
+        }]
+    };
+
+    Ok(FileDiff {
+        old_path: None,
+        binary: false,
+        truncated,
+        additions,
+        deletions: 0,
+        hunks,
+    })
+}
+
+fn clean_line(bytes: &[u8]) -> String {
+    let mut text = String::from_utf8_lossy(bytes).into_owned();
+    if text.ends_with('\n') {
+        text.pop();
+        if text.ends_with('\r') {
+            text.pop();
+        }
+    }
+    text
+}
+
+fn has_nul_in_prefix(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .take(BINARY_SNIFF_BYTES)
+        .any(|&byte| byte == 0)
+}
+
+fn file_has_nul(path: &Path) -> bool {
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(_) => return false,
+    };
+    let mut buf = [0u8; BINARY_SNIFF_BYTES];
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(count) => filled += count,
+            Err(_) => break,
+        }
+    }
+    buf[..filled].contains(&0)
+}
+
+fn read_trimmed(path: PathBuf) -> Option<String> {
+    let content = fs::read_to_string(path).ok()?;
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn short_hash(hash: &str) -> String {
+    hash.chars().take(7).collect()
+}
+
+fn merge_source(git_dir: &Path) -> String {
+    if let Some(message) = read_trimmed(git_dir.join("MERGE_MSG")) {
+        if let Some(name) = quoted_name(&message) {
+            return name;
+        }
+    }
+    if let Some(head) = read_trimmed(git_dir.join("MERGE_HEAD")) {
+        if let Some(first) = head.lines().next() {
+            let first = first.trim();
+            if !first.is_empty() {
+                return short_hash(first);
+            }
+        }
+    }
+    "MERGE_HEAD".to_string()
+}
+
+fn quoted_name(message: &str) -> Option<String> {
+    let line = message.lines().next()?;
+    let start = line.find(['\'', '"'])?;
+    let quote = line[start..].chars().next()?;
+    let rest = &line[start + quote.len_utf8()..];
+    let end = rest.find(quote)?;
+    let name = &rest[..end];
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use git2::{IndexAddOption, MergeOptions, Signature};
+    use tempfile::TempDir;
+
+    fn init_repo() -> (TempDir, Repository) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::init(dir.path()).unwrap();
+        {
+            let mut config = repo.config().unwrap();
+            config.set_str("user.name", "Test").unwrap();
+            config.set_str("user.email", "test@example.com").unwrap();
+        }
+        (dir, repo)
+    }
+
+    fn write_file(root: &Path, rel: &str, content: &str) {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, content).unwrap();
+    }
+
+    fn commit_all(repo: &Repository, message: &str) -> Oid {
+        let mut index = repo.index().unwrap();
+        index
+            .add_all(["*"].iter(), IndexAddOption::DEFAULT, None)
+            .unwrap();
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let signature = Signature::now("Test", "test@example.com").unwrap();
+        let parents: Vec<git2::Commit<'_>> = repo
+            .head()
+            .ok()
+            .and_then(|head| head.peel_to_commit().ok())
+            .into_iter()
+            .collect();
+        let parent_refs: Vec<&git2::Commit<'_>> = parents.iter().collect();
+        repo.commit(
+            Some("HEAD"),
+            &signature,
+            &signature,
+            message,
+            &tree,
+            &parent_refs,
+        )
+        .unwrap()
+    }
+
+    fn find_entry<'a>(snapshot: &'a Snapshot, path: &str) -> &'a FileStatus {
+        snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.path == PathBuf::from(path))
+            .expect("expected file status entry")
+    }
+
+    #[test]
+    fn empty_repo_and_untracked_file() {
+        let (dir, _repo) = init_repo();
+        let mut engine = Git2Engine::open(dir.path()).unwrap();
+
+        let snapshot = engine.snapshot().unwrap();
+        assert_eq!(snapshot.head, HeadState::Unborn);
+        assert!(snapshot.entries.is_empty());
+
+        write_file(dir.path(), "hello.txt", "one\ntwo\n");
+
+        let snapshot = engine.snapshot().unwrap();
+        assert_eq!(snapshot.head, HeadState::Unborn);
+        assert_eq!(snapshot.entries.len(), 1);
+        let entry = &snapshot.entries[0];
+        assert_eq!(entry.path, PathBuf::from("hello.txt"));
+        assert!(!entry.conflict);
+        assert!(entry.staged.is_none());
+        assert_eq!(
+            entry.unstaged,
+            Some(Change {
+                kind: EntryKind::New,
+                old_path: None
+            })
+        );
+
+        let diff = engine
+            .diff(Path::new("hello.txt"), DiffArea::Unstaged)
+            .unwrap();
+        assert!(!diff.binary);
+        assert!(!diff.truncated);
+        assert_eq!(diff.additions, 2);
+        assert_eq!(diff.deletions, 0);
+        assert_eq!(diff.hunks.len(), 1);
+        let hunk = &diff.hunks[0];
+        assert_eq!(hunk.old_start, 0);
+        assert_eq!(hunk.old_lines, 0);
+        assert_eq!(hunk.new_start, 1);
+        assert_eq!(hunk.new_lines, 2);
+        assert_eq!(hunk.header, "@@ -0,0 +1,2 @@");
+        assert_eq!(hunk.lines.len(), 2);
+        assert_eq!(hunk.lines[0].kind, DiffLineKind::Add);
+        assert_eq!(hunk.lines[0].old_lineno, None);
+        assert_eq!(hunk.lines[0].new_lineno, Some(1));
+        assert_eq!(hunk.lines[0].content, "one");
+        assert_eq!(hunk.lines[1].content, "two");
+    }
+
+    #[test]
+    fn normal_repo_staged_and_unstaged_changes() {
+        let (dir, repo) = init_repo();
+        write_file(dir.path(), "a.txt", "line1\nline2\n");
+        commit_all(&repo, "init");
+
+        write_file(dir.path(), "a.txt", "line1\nline2 changed\n");
+        let mut engine = Git2Engine::open(dir.path()).unwrap();
+        let snapshot = engine.snapshot().unwrap();
+        match &snapshot.head {
+            HeadState::Normal {
+                branch,
+                ahead,
+                behind,
+                ..
+            } => {
+                assert!(!branch.is_empty());
+                assert_eq!(*ahead, None);
+                assert_eq!(*behind, None);
+            }
+            other => panic!("expected normal head, got {other:?}"),
+        }
+        let entry = find_entry(&snapshot, "a.txt");
+        assert!(!entry.has_both());
+        assert!(entry.staged.is_none());
+        assert_eq!(
+            entry.unstaged.as_ref().map(|change| &change.kind),
+            Some(&EntryKind::Modified)
+        );
+
+        {
+            let mut index = repo.index().unwrap();
+            index.add_path(Path::new("a.txt")).unwrap();
+            index.write().unwrap();
+        }
+        write_file(dir.path(), "a.txt", "line1\nline2 staged then modified\n");
+
+        let snapshot = engine.snapshot().unwrap();
+        let entry = find_entry(&snapshot, "a.txt");
+        assert!(entry.has_both());
+        assert_eq!(
+            entry.staged.as_ref().map(|change| &change.kind),
+            Some(&EntryKind::Modified)
+        );
+        assert_eq!(
+            entry.unstaged.as_ref().map(|change| &change.kind),
+            Some(&EntryKind::Modified)
+        );
+
+        let staged = engine.diff(Path::new("a.txt"), DiffArea::Staged).unwrap();
+        let unstaged = engine.diff(Path::new("a.txt"), DiffArea::Unstaged).unwrap();
+        assert_ne!(staged, unstaged);
+        assert!(staged
+            .hunks
+            .iter()
+            .flat_map(|hunk| &hunk.lines)
+            .any(|line| line.kind == DiffLineKind::Add && line.content == "line2 changed"));
+        assert!(unstaged
+            .hunks
+            .iter()
+            .flat_map(|hunk| &hunk.lines)
+            .any(|line| line.kind == DiffLineKind::Add
+                && line.content == "line2 staged then modified"));
+    }
+
+    #[test]
+    fn staged_rename_is_detected() {
+        let (dir, repo) = init_repo();
+        write_file(dir.path(), "old.txt", "same content\nline2\n");
+        commit_all(&repo, "init");
+
+        fs::rename(dir.path().join("old.txt"), dir.path().join("new.txt")).unwrap();
+        {
+            let mut index = repo.index().unwrap();
+            index.remove_path(Path::new("old.txt")).unwrap();
+            index.add_path(Path::new("new.txt")).unwrap();
+            index.write().unwrap();
+        }
+
+        let mut engine = Git2Engine::open(dir.path()).unwrap();
+        let snapshot = engine.snapshot().unwrap();
+        let entry = find_entry(&snapshot, "new.txt");
+        assert!(!entry.conflict);
+        let staged = entry.staged.as_ref().expect("expected staged rename");
+        assert_eq!(staged.kind, EntryKind::Renamed);
+        assert_eq!(staged.old_path, Some(PathBuf::from("old.txt")));
+
+        let diff = engine.diff(Path::new("new.txt"), DiffArea::Staged).unwrap();
+        assert_eq!(diff.old_path, Some(PathBuf::from("old.txt")));
+        assert!(!diff.binary);
+        assert!(diff.hunks.is_empty());
+        assert_eq!(diff.additions, 0);
+        assert_eq!(diff.deletions, 0);
+    }
+
+    #[test]
+    fn binary_files_are_flagged() {
+        let (dir, repo) = init_repo();
+        fs::write(dir.path().join("data.bin"), b"\x00\x01\x02hello").unwrap();
+
+        let mut engine = Git2Engine::open(dir.path()).unwrap();
+        let diff = engine
+            .diff(Path::new("data.bin"), DiffArea::Unstaged)
+            .unwrap();
+        assert!(diff.binary);
+        assert!(diff.hunks.is_empty());
+
+        commit_all(&repo, "add binary");
+        fs::write(dir.path().join("data.bin"), b"\x00\x01\x02world\x00").unwrap();
+        let diff = engine
+            .diff(Path::new("data.bin"), DiffArea::Unstaged)
+            .unwrap();
+        assert!(diff.binary);
+        assert!(diff.hunks.is_empty());
+    }
+
+    #[test]
+    fn large_untracked_file_is_truncated() {
+        let (dir, _repo) = init_repo();
+        let content: String = (1..=20_050).map(|index| format!("line {index}\n")).collect();
+        write_file(dir.path(), "big.txt", &content);
+
+        let mut engine = Git2Engine::open(dir.path()).unwrap();
+        let diff = engine
+            .diff(Path::new("big.txt"), DiffArea::Unstaged)
+            .unwrap();
+        assert!(diff.truncated);
+        assert!(!diff.binary);
+        assert_eq!(diff.additions, 20_050);
+        let total_lines: usize = diff.hunks.iter().map(|hunk| hunk.lines.len()).sum();
+        assert_eq!(total_lines, 20_000);
+    }
+
+    #[test]
+    fn head_states_with_upstream_and_detached() {
+        let (dir, repo) = init_repo();
+        write_file(dir.path(), "base.txt", "base\n");
+        let base = commit_all(&repo, "base");
+        let default_branch = repo
+            .head()
+            .unwrap()
+            .shorthand()
+            .unwrap()
+            .to_string();
+
+        repo.branch("feature", &repo.find_commit(base).unwrap(), false)
+            .unwrap();
+        repo.reference("refs/remotes/origin/main", base, true, "test")
+            .unwrap();
+        {
+            let mut config = repo.config().unwrap();
+            config.set_str("remote.origin.url", "file:///nonexistent").unwrap();
+            config
+                .set_str("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*")
+                .unwrap();
+            config.set_str("branch.feature.remote", "origin").unwrap();
+            config.set_str("branch.feature.merge", "refs/heads/main").unwrap();
+        }
+        repo.set_head("refs/heads/feature").unwrap();
+        write_file(dir.path(), "feature.txt", "feature\n");
+        let feature_commit = commit_all(&repo, "feature work");
+
+        let mut engine = Git2Engine::open(dir.path()).unwrap();
+        let snapshot = engine.snapshot().unwrap();
+        match snapshot.head {
+            HeadState::Normal {
+                branch,
+                oid,
+                ahead,
+                behind,
+            } => {
+                assert_eq!(branch, "feature");
+                assert_eq!(oid, feature_commit.to_string());
+                assert_eq!(ahead, Some(1));
+                assert_eq!(behind, Some(0));
+            }
+            other => panic!("expected normal head, got {other:?}"),
+        }
+
+        let branches = engine.branches().unwrap();
+        let feature = branches
+            .iter()
+            .find(|branch| !branch.is_remote && branch.name == "feature")
+            .expect("feature branch");
+        assert!(feature.is_current);
+        assert_eq!(feature.upstream.as_deref(), Some("origin/main"));
+        assert_eq!(feature.ahead, Some(1));
+        assert_eq!(feature.behind, Some(0));
+        assert!(branches
+            .iter()
+            .any(|branch| branch.is_remote && branch.name == "origin/main"));
+        assert!(branches
+            .iter()
+            .any(|branch| !branch.is_remote && branch.name == default_branch));
+
+        repo.set_head_detached(feature_commit).unwrap();
+        let snapshot = engine.snapshot().unwrap();
+        assert_eq!(
+            snapshot.head,
+            HeadState::Detached {
+                oid: feature_commit.to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn merge_conflict_is_reported_and_parsed() {
+        let (dir, repo) = init_repo();
+        write_file(dir.path(), "conflict.txt", "base\n");
+        let base = commit_all(&repo, "base");
+        let main_branch = repo.head().unwrap().shorthand().unwrap().to_string();
+
+        repo.branch("other", &repo.find_commit(base).unwrap(), false)
+            .unwrap();
+
+        write_file(dir.path(), "conflict.txt", "ours\n");
+        commit_all(&repo, "ours");
+
+        repo.set_head("refs/heads/other").unwrap();
+        let mut checkout = git2::build::CheckoutBuilder::new();
+        checkout.force();
+        repo.checkout_head(Some(&mut checkout)).unwrap();
+        write_file(dir.path(), "conflict.txt", "theirs\n");
+        let theirs = commit_all(&repo, "theirs");
+
+        repo.set_head(&format!("refs/heads/{main_branch}"))
+            .unwrap();
+        let mut checkout = git2::build::CheckoutBuilder::new();
+        checkout.force();
+        repo.checkout_head(Some(&mut checkout)).unwrap();
+
+        let annotated = repo.find_annotated_commit(theirs).unwrap();
+        let mut merge_options = MergeOptions::new();
+        repo.merge(&[&annotated], Some(&mut merge_options), None)
+            .unwrap();
+
+        let mut engine = Git2Engine::open(dir.path()).unwrap();
+        let snapshot = engine.snapshot().unwrap();
+        let entry = find_entry(&snapshot, "conflict.txt");
+        assert!(entry.conflict);
+        assert!(entry.staged.is_none());
+        assert!(entry.unstaged.is_none());
+
+        match engine.op_state().unwrap() {
+            RepoOpState::Merging { target, .. } => assert_eq!(target, main_branch),
+            other => panic!("expected merging state, got {other:?}"),
+        }
+
+        let diff = engine
+            .diff(Path::new("conflict.txt"), DiffArea::Conflict)
+            .unwrap();
+        assert!(!diff.binary);
+        let lines: Vec<&DiffLine> = diff
+            .hunks
+            .iter()
+            .flat_map(|hunk| &hunk.lines)
+            .collect();
+        assert!(lines
+            .iter()
+            .any(|line| line.kind == DiffLineKind::Del && line.content == "ours"));
+        assert!(lines
+            .iter()
+            .any(|line| line.kind == DiffLineKind::Add && line.content == "theirs"));
+        assert!(lines
+            .iter()
+            .any(|line| line.kind == DiffLineKind::Context && line.content.starts_with("<<<<<<<")));
+        assert!(lines
+            .iter()
+            .any(|line| line.kind == DiffLineKind::Context && line.content.starts_with("=======")));
+        assert!(lines
+            .iter()
+            .any(|line| line.kind == DiffLineKind::Context && line.content.starts_with(">>>>>>>")));
+    }
+
+    #[test]
+    fn read_only_operations_do_not_touch_index() {
+        let (dir, repo) = init_repo();
+        write_file(dir.path(), "a.txt", "hello\n");
+        commit_all(&repo, "init");
+        write_file(dir.path(), "a.txt", "hello world\n");
+
+        let index_path = dir.path().join(".git/index");
+        let before_mtime = fs::metadata(&index_path).unwrap().modified().unwrap();
+        let before_bytes = fs::read(&index_path).unwrap();
+
+        let mut engine = Git2Engine::open(dir.path()).unwrap();
+        let _ = engine.snapshot().unwrap();
+        let _ = engine.diff(Path::new("a.txt"), DiffArea::Unstaged).unwrap();
+        let _ = engine.diff(Path::new("a.txt"), DiffArea::Staged).unwrap();
+
+        let after_mtime = fs::metadata(&index_path).unwrap().modified().unwrap();
+        let after_bytes = fs::read(&index_path).unwrap();
+        assert_eq!(before_mtime, after_mtime);
+        assert_eq!(before_bytes, after_bytes);
+        assert!(!dir.path().join(".git/index.lock").exists());
+    }
+
+    #[test]
+    fn graph_commit_detail_and_capabilities() {
+        let (dir, repo) = init_repo();
+        write_file(dir.path(), "a.txt", "one\n");
+        let first = commit_all(&repo, "first commit");
+
+        let object = repo.find_object(first, None).unwrap();
+        repo.tag_lightweight("v0.1", &object, false).unwrap();
+        repo.branch("feature", &repo.find_commit(first).unwrap(), false)
+            .unwrap();
+
+        write_file(dir.path(), "a.txt", "one\ntwo\n");
+        let second = commit_all(&repo, "second commit");
+
+        let mut engine = Git2Engine::open(dir.path()).unwrap();
+        let rows = engine.graph(10).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].hash, second.to_string());
+        assert_eq!(rows[0].subject, "second commit");
+        assert_eq!(rows[0].author, "Test");
+        assert_eq!(rows[0].parents, vec![first.to_string()]);
+        assert!(rows[0]
+            .refs
+            .iter()
+            .any(|badge| badge.kind == RefKind::Head && badge.name == "HEAD"));
+        assert_eq!(rows[0].lane, 0);
+        assert!(rows[0].edges.is_empty());
+
+        let first_row = rows
+            .iter()
+            .find(|row| row.hash == first.to_string())
+            .unwrap();
+        assert!(first_row
+            .refs
+            .iter()
+            .any(|badge| badge.kind == RefKind::LocalBranch && badge.name == "feature"));
+        assert!(first_row
+            .refs
+            .iter()
+            .any(|badge| badge.kind == RefKind::Tag && badge.name == "#v0.1"));
+
+        let detail = engine.commit_detail(&second.to_string()).unwrap();
+        assert_eq!(detail.hash, second.to_string());
+        assert_eq!(detail.subject, "second commit");
+        assert_eq!(detail.author, "Test");
+        assert_eq!(detail.email, "test@example.com");
+        assert_eq!(detail.parents, vec![first.to_string()]);
+        assert_eq!(detail.files.len(), 1);
+        assert_eq!(detail.files[0].path, PathBuf::from("a.txt"));
+        assert_eq!(detail.files[0].kind, EntryKind::Modified);
+        assert_eq!(detail.files[0].additions, 1);
+        assert_eq!(detail.files[0].deletions, 0);
+        assert_eq!(detail.additions, 1);
+        assert_eq!(detail.deletions, 0);
+
+        let diff = engine
+            .commit_diff(&second.to_string(), Path::new("a.txt"))
+            .unwrap();
+        assert_eq!(diff.additions, 1);
+        assert_eq!(diff.deletions, 0);
+        assert!(diff
+            .hunks
+            .iter()
+            .flat_map(|hunk| &hunk.lines)
+            .any(|line| line.kind == DiffLineKind::Add && line.content == "two"));
+
+        let worktrees = engine.worktrees().unwrap();
+        assert!(worktrees
+            .iter()
+            .any(|worktree| worktree.is_main && worktree.is_current));
+        assert_eq!(engine.op_state().unwrap(), RepoOpState::None);
+
+        let capabilities = engine.capabilities();
+        assert!(!capabilities.hooks_supported);
+    }
+}
