@@ -226,7 +226,7 @@ impl GitGApp {
             worker_dead: false,
         };
         session.handle.snapshot();
-        session.handle.graph(GRAPH_LIMIT);
+        session.handle.graph(GRAPH_LIMIT, 0);
         Ok(session)
     }
 
@@ -284,11 +284,14 @@ impl GitGApp {
                     }
                     if head_changed {
                         session.graph_loading = true;
-                        session.handle.graph(GRAPH_LIMIT);
+                        session.handle.graph(GRAPH_LIMIT, 0);
                     }
                 }
-                RepoEvent::Graph { rows, .. } => {
-                    session.graph = rows;
+                RepoEvent::Graph { page, .. } => {
+                    session.graph = match page {
+                        Ok(page) => page.commits,
+                        Err(_) => Vec::new(),
+                    };
                     session.graph_loading = false;
                     repair_selected_commit(view, &session.graph);
                     let commit_missing = matches!(
@@ -936,9 +939,9 @@ mod tests {
     }
 
     fn sample_snapshot() -> Snapshot {
-        Snapshot {
-            head: HeadState::Unborn,
-            entries: vec![
+        Snapshot::new(
+            HeadState::Unborn,
+            vec![
                 status("conflict.txt", None, None, true),
                 status(
                     "both.txt",
@@ -950,7 +953,7 @@ mod tests {
                 status("staged_new.txt", Some(EntryKind::New), None, false),
                 status("untracked.txt", None, Some(EntryKind::New), false),
             ],
-        }
+        )
     }
 
     fn key(section: ListSection, path: &str) -> RowKey {
@@ -1209,10 +1212,10 @@ mod tests {
     #[test]
     fn commit_button_state_covers_all_rules() {
         // Unborn + staged + message -> 启用。
-        let unborn_staged = Snapshot {
-            head: HeadState::Unborn,
-            entries: vec![status("first.txt", Some(EntryKind::New), None, false)],
-        };
+        let unborn_staged = Snapshot::new(
+            HeadState::Unborn,
+            vec![status("first.txt", Some(EntryKind::New), None, false)],
+        );
         assert_eq!(commit_button_state(&unborn_staged, "first"), Ok(()));
 
         // 即使消息为空，冲突也会阻止。
@@ -1224,25 +1227,25 @@ mod tests {
         assert_eq!(commit_button_state(&conflict, "msg"), Err(CommitBlock::Conflict));
 
         // 空/空白消息会阻止。
-        let staged = Snapshot {
-            head: HeadState::Normal {
+        let staged = Snapshot::new(
+            HeadState::Normal {
                 branch: "main".into(),
                 oid: "abc".into(),
                 ahead: None,
                 behind: None,
             },
-            entries: vec![status("a.txt", Some(EntryKind::Modified), None, false)],
-        };
+            vec![status("a.txt", Some(EntryKind::Modified), None, false)],
+        );
         assert_eq!(
             commit_button_state(&staged, "   \n"),
             Err(CommitBlock::EmptyMessage)
         );
 
         // 没有已暂存变更，但工作区有脏改动。
-        let unstaged_only = Snapshot {
-            head: HeadState::Unborn,
-            entries: vec![status("a.txt", None, Some(EntryKind::New), false)],
-        };
+        let unstaged_only = Snapshot::new(
+            HeadState::Unborn,
+            vec![status("a.txt", None, Some(EntryKind::New), false)],
+        );
         assert_eq!(
             commit_button_state(&unstaged_only, "msg"),
             Err(CommitBlock::NoStaged)
@@ -1253,15 +1256,15 @@ mod tests {
         );
 
         // 干净仓库。
-        let clean = Snapshot {
-            head: HeadState::Normal {
+        let clean = Snapshot::new(
+            HeadState::Normal {
                 branch: "main".into(),
                 oid: "abc".into(),
                 ahead: None,
                 behind: None,
             },
-            entries: Vec::new(),
-        };
+            Vec::new(),
+        );
         assert_eq!(commit_button_state(&clean, "msg"), Err(CommitBlock::Clean));
         assert_eq!(commit_button_state(&clean, ""), Err(CommitBlock::Clean));
         assert_eq!(

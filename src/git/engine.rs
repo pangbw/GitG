@@ -7,8 +7,8 @@ use std::fmt;
 use std::path::Path;
 
 use super::types::{
-    BranchInfo, Capabilities, CommitDetail, DiffArea, FileDiff, GraphRow, PullStrategy, PushOptions,
-    PushOutcome, RepoOpState, Snapshot, SyncProgress, WorktreeInfo,
+    BranchInfo, Capabilities, CommitDetail, DiffArea, FileDiff, GraphPage, PullStrategy,
+    PushOptions, PushOutcome, RepoOpState, Snapshot, SyncProgress, WorktreeInfo,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,7 +51,7 @@ pub trait GitEngine: Sized {
     fn unstage_all(&mut self) -> Result<(), GitError>;
     /// 返回新提交的 oid。
     fn commit(&mut self, message: &str) -> Result<String, GitError>;
-    fn graph(&mut self, limit: usize) -> Result<Vec<GraphRow>, GitError>;
+    fn graph(&mut self, limit: usize, skip: usize) -> Result<GraphPage, GitError>;
     fn commit_detail(&mut self, oid: &str) -> Result<CommitDetail, GitError>;
     fn commit_diff(&mut self, oid: &str, path: &Path) -> Result<FileDiff, GitError>;
     fn branches(&mut self) -> Result<Vec<BranchInfo>, GitError>;

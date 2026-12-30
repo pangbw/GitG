@@ -88,9 +88,49 @@ pub enum HeadState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConflictEntry {
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
     pub head: HeadState,
     pub entries: Vec<FileStatus>,
+    pub op_state: RepoOpState,
+    pub conflicts: Vec<ConflictEntry>,
+}
+
+impl Snapshot {
+    pub fn new(head: HeadState, entries: Vec<FileStatus>) -> Snapshot {
+        let conflicts = entries
+            .iter()
+            .filter(|entry| entry.conflict)
+            .map(|entry| ConflictEntry {
+                path: entry.path.clone(),
+            })
+            .collect();
+        Snapshot {
+            head,
+            entries,
+            op_state: RepoOpState::None,
+            conflicts,
+        }
+    }
+
+    pub fn status(&self) -> RepoStatus {
+        RepoStatus {
+            head: self.head.clone(),
+            op_state: self.op_state.clone(),
+            conflicts: self.conflicts.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoStatus {
+    pub head: HeadState,
+    pub op_state: RepoOpState,
+    pub conflicts: Vec<ConflictEntry>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +159,13 @@ pub enum RefKind {
 pub struct RefBadge {
     pub name: String,
     pub kind: RefKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphPage {
+    pub commits: Vec<GraphRow>,
+    pub has_more: bool,
+    pub total: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -211,7 +258,9 @@ pub enum PushOutcome {
 pub enum RepoOpState {
     None,
     Merging { source: String, target: String },
-    Rebasing { source: String, target: String },
+    Rebasing { source: String, target: String, step: u32, total: Option<u32> },
+    CherryPick { source: String, target: String },
+    Revert { source: String, target: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -288,26 +337,41 @@ mod tests {
 
     #[test]
     fn snapshot_constructs_with_head_and_entries() {
-        let snapshot = Snapshot {
-            head: HeadState::Normal {
+        let snapshot = Snapshot::new(
+            HeadState::Normal {
                 branch: "main".into(),
                 oid: "abc123".into(),
                 ahead: Some(1),
                 behind: None,
             },
-            entries: vec![FileStatus {
-                path: PathBuf::from("src/main.rs"),
-                staged: None,
-                unstaged: Some(Change {
-                    kind: EntryKind::Modified,
-                    old_path: None,
-                }),
-                conflict: false,
-            }],
-        };
+            vec![
+                FileStatus {
+                    path: PathBuf::from("src/main.rs"),
+                    staged: None,
+                    unstaged: Some(Change {
+                        kind: EntryKind::Modified,
+                        old_path: None,
+                    }),
+                    conflict: false,
+                },
+                FileStatus {
+                    path: PathBuf::from("conflict.txt"),
+                    staged: None,
+                    unstaged: None,
+                    conflict: true,
+                },
+            ],
+        );
 
-        assert_eq!(snapshot.entries.len(), 1);
+        assert_eq!(snapshot.entries.len(), 2);
         assert_eq!(snapshot.entries[0].path, PathBuf::from("src/main.rs"));
+        assert_eq!(snapshot.conflicts, vec![ConflictEntry {
+            path: PathBuf::from("conflict.txt"),
+        }]);
+        assert_eq!(snapshot.op_state, RepoOpState::None);
+        let status = snapshot.status();
+        assert_eq!(status.head, snapshot.head);
+        assert_eq!(status.conflicts, snapshot.conflicts);
         assert!(matches!(
             snapshot.head,
             HeadState::Normal {

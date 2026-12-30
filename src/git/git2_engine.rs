@@ -18,10 +18,10 @@ use git2::{
 
 use super::engine::{GitEngine, GitError, GitErrorKind};
 use super::types::{
-    BranchInfo, Capabilities, Change, CommitDetail, CommitFile, DiffArea, DiffLine, DiffLineKind,
-    EdgeKind, EntryKind, FileDiff, FileStatus, GraphEdge, GraphRow, HeadState, Hunk, PullStrategy,
-    PushOptions, PushOutcome, RefBadge, RefKind, RepoOpState, Snapshot, SyncOp, SyncProgress,
-    WorktreeInfo,
+    BranchInfo, Capabilities, Change, CommitDetail, CommitFile, ConflictEntry, DiffArea, DiffLine,
+    DiffLineKind, EdgeKind, EntryKind, FileDiff, FileStatus, GraphEdge, GraphPage, GraphRow,
+    HeadState, Hunk, PullStrategy, PushOptions, PushOutcome, RefBadge, RefKind, RepoOpState,
+    Snapshot, SyncOp, SyncProgress, WorktreeInfo,
 };
 
 /// [`FileDiff`] 中保留的最大 diff 行数。
@@ -34,6 +34,9 @@ const MAX_GRAPH_LANES: usize = 8;
 pub struct Git2Engine {
     repo: Repository,
     workdir: PathBuf,
+    graph_total: Option<(Oid, u32)>,
+    #[cfg(test)]
+    graph_total_recomputes: usize,
 }
 
 impl std::fmt::Debug for Git2Engine {
@@ -104,6 +107,64 @@ impl Git2Engine {
             return None;
         }
         head.shorthand().map(str::to_string)
+    }
+
+    fn detect_op_state(&self) -> Result<RepoOpState, GitError> {
+        let git_dir = self.repo.path();
+
+        if git_dir.join("MERGE_HEAD").is_file() {
+            return Ok(RepoOpState::Merging {
+                source: merge_source(git_dir),
+                target: self.current_target_label(),
+            });
+        }
+
+        for (dir_name, step_file, total_file) in [
+            ("rebase-merge", "msgnum", "end"),
+            ("rebase-apply", "next", "last"),
+        ] {
+            let dir = git_dir.join(dir_name);
+            if dir.is_dir() {
+                let target = read_trimmed(dir.join("head-name"))
+                    .map(|name| {
+                        name.strip_prefix("refs/heads/")
+                            .unwrap_or(&name)
+                            .to_string()
+                    })
+                    .or_else(|| self.current_branch_name())
+                    .unwrap_or_else(|| self.current_target_label());
+                let source = read_trimmed(dir.join("onto"))
+                    .map(|oid| short_hash(&oid))
+                    .unwrap_or_else(|| "HEAD".to_string());
+                let step = read_trimmed(dir.join(step_file))
+                    .and_then(|value| value.parse::<u32>().ok())
+                    .unwrap_or(1);
+                let total = read_trimmed(dir.join(total_file))
+                    .and_then(|value| value.parse::<u32>().ok());
+                return Ok(RepoOpState::Rebasing {
+                    source,
+                    target,
+                    step,
+                    total,
+                });
+            }
+        }
+
+        if git_dir.join("CHERRY_PICK_HEAD").is_file() {
+            return Ok(RepoOpState::CherryPick {
+                source: op_source(git_dir, "CHERRY_PICK_HEAD"),
+                target: self.current_target_label(),
+            });
+        }
+
+        if git_dir.join("REVERT_HEAD").is_file() {
+            return Ok(RepoOpState::Revert {
+                source: op_source(git_dir, "REVERT_HEAD"),
+                target: self.current_target_label(),
+            });
+        }
+
+        Ok(RepoOpState::None)
     }
 
     fn current_target_label(&self) -> String {
@@ -964,11 +1025,43 @@ impl GitEngine for Git2Engine {
             .workdir()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| repo.path().to_path_buf());
-        Ok(Self { repo, workdir })
+        Ok(Self {
+            repo,
+            workdir,
+            graph_total: None,
+            #[cfg(test)]
+            graph_total_recomputes: 0,
+        })
     }
 
     fn snapshot(&mut self) -> Result<Snapshot, GitError> {
         let head = self.head_state()?;
+
+        let conflict_paths = {
+            let index = self.repo.index().map_err(git_error)?;
+            let mut paths: Vec<PathBuf> = Vec::new();
+            let conflicts = index.conflicts().map_err(git_error)?;
+            for conflict in conflicts {
+                let conflict = conflict.map_err(git_error)?;
+                let path = [
+                    conflict.our.as_ref(),
+                    conflict.ancestor.as_ref(),
+                    conflict.their.as_ref(),
+                ]
+                .into_iter()
+                .flatten()
+                .next()
+                .map(|entry| {
+                    PathBuf::from(String::from_utf8_lossy(&entry.path).into_owned())
+                });
+                if let Some(path) = path {
+                    if !paths.contains(&path) {
+                        paths.push(path);
+                    }
+                }
+            }
+            paths
+        };
 
         let mut opts = StatusOptions::new();
         opts.include_untracked(true)
@@ -988,7 +1081,7 @@ impl GitEngine for Git2Engine {
                 None => continue,
             };
 
-            if status.contains(Status::CONFLICTED) {
+            if conflict_paths.contains(&path) {
                 entries.push(FileStatus {
                     path,
                     staged: None,
@@ -1011,9 +1104,34 @@ impl GitEngine for Git2Engine {
             });
         }
 
-        Ok(Snapshot { head, entries })
-    }
+        // 确保每个 index 冲突路径都有匹配条目，使
+        // `conflicts.len()` 始终等于冲突条目数。
+        for path in &conflict_paths {
+            if !entries
+                .iter()
+                .any(|entry| entry.conflict && entry.path == *path)
+            {
+                entries.push(FileStatus {
+                    path: path.clone(),
+                    staged: None,
+                    unstaged: None,
+                    conflict: true,
+                });
+            }
+        }
 
+        let conflicts = conflict_paths
+            .into_iter()
+            .map(|path| ConflictEntry { path })
+            .collect();
+        let op_state = self.detect_op_state()?;
+        Ok(Snapshot {
+            head,
+            entries,
+            op_state,
+            conflicts,
+        })
+    }
     fn diff(&mut self, path: &Path, area: DiffArea) -> Result<FileDiff, GitError> {
         let rel = self.relative_path(path);
         match area {
@@ -1165,20 +1283,39 @@ impl GitEngine for Git2Engine {
         Ok(oid.to_string())
     }
 
-    fn graph(&mut self, limit: usize) -> Result<Vec<GraphRow>, GitError> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
+    fn graph(&mut self, limit: usize, skip: usize) -> Result<GraphPage, GitError> {
         let head = match self.repo.head() {
             Ok(head) => head,
             Err(err) if matches!(err.code(), ErrorCode::UnbornBranch | ErrorCode::NotFound) => {
-                return Ok(Vec::new());
+                return Ok(GraphPage {
+                    commits: Vec::new(),
+                    has_more: false,
+                    total: Some(0),
+                });
             }
             Err(err) => return Err(git_error(err)),
         };
         let head_oid = match head.target() {
             Some(oid) => oid,
             None => head.peel_to_commit().map_err(git_error)?.id(),
+        };
+
+        let total = if skip == 0 {
+            let cached = self.graph_total;
+            match cached {
+                Some((cached_oid, cached_total)) if cached_oid == head_oid => Some(cached_total),
+                _ => {
+                    let count = count_reachable_commits(&self.repo, head_oid)?;
+                    self.graph_total = Some((head_oid, count));
+                    #[cfg(test)]
+                    {
+                        self.graph_total_recomputes += 1;
+                    }
+                    Some(count)
+                }
+            }
+        } else {
+            None
         };
 
         let mut badges = self.ref_badges()?;
@@ -1206,17 +1343,22 @@ impl GitEngine for Git2Engine {
             });
         }
 
+        let probe_index = skip.saturating_add(limit);
+        let mut index = 0usize;
+        let mut has_more = false;
         let mut lanes: Vec<Option<Oid>> = Vec::new();
         let mut rows = Vec::new();
-        for oid in walk.take(limit) {
+        for oid in walk {
             let oid = oid.map_err(git_error)?;
+            if index == probe_index {
+                has_more = true;
+                break;
+            }
             let commit = self.repo.find_commit(oid).map_err(git_error)?;
             let parent_oids: Vec<Oid> = commit.parent_ids().collect();
-            let parents: Vec<String> = parent_oids.iter().map(|parent| parent.to_string()).collect();
-            let subject = commit.summary().unwrap_or("").to_string();
-            let author = commit.author().name().unwrap_or("").to_string();
-            let refs = badges.remove(&oid).unwrap_or_default();
 
+            // 按 revwalk 顺序为每个提交更新 lane 状态（包括
+            // 被跳过的页），使 lane 在各页之间保持一致。
             let lane = match lanes.iter().position(|slot| *slot == Some(oid)) {
                 Some(index) => {
                     for (other, slot) in lanes.iter_mut().enumerate() {
@@ -1233,8 +1375,8 @@ impl GitEngine for Git2Engine {
             }
 
             let mut edges: Vec<GraphEdge> = Vec::new();
-            for (index, parent) in parent_oids.iter().copied().enumerate() {
-                if index == 0 {
+            for (parent_index, parent) in parent_oids.iter().copied().enumerate() {
+                if parent_index == 0 {
                     if let Some(target) = lanes.iter().position(|slot| *slot == Some(parent)) {
                         push_edge(
                             &mut edges,
@@ -1293,20 +1435,31 @@ impl GitEngine for Git2Engine {
                 lanes.pop();
             }
 
-            rows.push(GraphRow {
-                hash: oid.to_string(),
-                subject,
-                author,
-                time: commit.time().seconds(),
-                parents,
-                refs,
-                lane,
-                edges,
-            });
+            if index >= skip {
+                let parents: Vec<String> =
+                    parent_oids.iter().map(|parent| parent.to_string()).collect();
+                let subject = commit.summary().unwrap_or("").to_string();
+                let author = commit.author().name().unwrap_or("").to_string();
+                let refs = badges.remove(&oid).unwrap_or_default();
+                rows.push(GraphRow {
+                    hash: oid.to_string(),
+                    subject,
+                    author,
+                    time: commit.time().seconds(),
+                    parents,
+                    refs,
+                    lane,
+                    edges,
+                });
+            }
+            index += 1;
         }
-        Ok(rows)
+        Ok(GraphPage {
+            commits: rows,
+            has_more,
+            total,
+        })
     }
-
     fn commit_detail(&mut self, oid: &str) -> Result<CommitDetail, GitError> {
         let oid = parse_oid(oid)?;
         let commit = self.repo.find_commit(oid).map_err(git_error)?;
@@ -1615,34 +1768,7 @@ impl GitEngine for Git2Engine {
     }
 
     fn op_state(&mut self) -> Result<RepoOpState, GitError> {
-        let git_dir = self.repo.path();
-
-        if git_dir.join("MERGE_HEAD").is_file() {
-            return Ok(RepoOpState::Merging {
-                source: merge_source(git_dir),
-                target: self.current_target_label(),
-            });
-        }
-
-        for dir_name in ["rebase-merge", "rebase-apply"] {
-            let dir = git_dir.join(dir_name);
-            if dir.is_dir() {
-                let target = read_trimmed(dir.join("head-name"))
-                    .map(|name| {
-                        name.strip_prefix("refs/heads/")
-                            .unwrap_or(&name)
-                            .to_string()
-                    })
-                    .or_else(|| self.current_branch_name())
-                    .unwrap_or_else(|| self.current_target_label());
-                let source = read_trimmed(dir.join("onto"))
-                    .map(|oid| short_hash(&oid))
-                    .unwrap_or_else(|| "HEAD".to_string());
-                return Ok(RepoOpState::Rebasing { source, target });
-            }
-        }
-
-        Ok(RepoOpState::None)
+        self.detect_op_state()
     }
 
     fn checkout_branch(&mut self, branch: &str) -> Result<(), GitError> {
@@ -2538,6 +2664,10 @@ fn short_hash(hash: &str) -> String {
 }
 
 fn merge_source(git_dir: &Path) -> String {
+    op_source(git_dir, "MERGE_HEAD")
+}
+
+fn op_source(git_dir: &Path, head_file: &str) -> String {
     if let Some(message) = read_trimmed(git_dir.join("MERGE_MSG")) {
         if let Some(name) = quoted_name(&message) {
             if name.len() >= 40 && name.chars().all(|character| character.is_ascii_hexdigit()) {
@@ -2546,7 +2676,7 @@ fn merge_source(git_dir: &Path) -> String {
             return name;
         }
     }
-    if let Some(head) = read_trimmed(git_dir.join("MERGE_HEAD")) {
+    if let Some(head) = read_trimmed(git_dir.join(head_file)) {
         if let Some(first) = head.lines().next() {
             let first = first.trim();
             if !first.is_empty() {
@@ -2554,7 +2684,20 @@ fn merge_source(git_dir: &Path) -> String {
             }
         }
     }
-    "MERGE_HEAD".to_string()
+    head_file.to_string()
+}
+
+fn count_reachable_commits(repo: &Repository, head_oid: Oid) -> Result<u32, GitError> {
+    let mut walk = repo.revwalk().map_err(git_error)?;
+    walk.set_sorting(Sort::TOPOLOGICAL | Sort::TIME)
+        .map_err(git_error)?;
+    walk.push(head_oid).map_err(git_error)?;
+    let mut count: u32 = 0;
+    for oid in walk {
+        oid.map_err(git_error)?;
+        count = count.saturating_add(1);
+    }
+    Ok(count)
 }
 
 fn quoted_name(message: &str) -> Option<String> {
@@ -3000,7 +3143,7 @@ mod tests {
         let second = commit_all(&repo, "second commit");
 
         let mut engine = Git2Engine::open(dir.path()).unwrap();
-        let rows = engine.graph(10).unwrap();
+        let rows = engine.graph(10, 0).unwrap().commits;
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].hash, second.to_string());
         assert_eq!(rows[0].subject, "second commit");
@@ -3303,7 +3446,7 @@ mod tests {
         }
         assert!(snapshot.entries.is_empty());
 
-        let rows = engine.graph(10).unwrap();
+        let rows = engine.graph(10, 0).unwrap().commits;
         assert_eq!(rows[0].hash, oid);
         assert_eq!(rows[0].subject, "second commit");
 
@@ -3407,7 +3550,7 @@ mod tests {
         }
         assert!(snapshot.entries.is_empty());
 
-        let rows = engine.graph(10).unwrap();
+        let rows = engine.graph(10, 0).unwrap().commits;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].hash, oid);
     }
@@ -3479,7 +3622,7 @@ mod tests {
     fn graph_linear_history_lanes_and_edges() {
         let (dir, _repo, (first, second, third)) = linear_three_commits();
         let mut engine = Git2Engine::open(dir.path()).unwrap();
-        let rows = engine.graph(10).unwrap();
+        let rows = engine.graph(10, 0).unwrap().commits;
         assert_eq!(rows.len(), 3);
         assert_eq!(
             rows.iter().map(|row| row.hash.as_str()).collect::<Vec<_>>(),
@@ -3502,7 +3645,7 @@ mod tests {
     fn graph_respects_limit() {
         let (dir, _repo, (first, second, third)) = linear_three_commits();
         let mut engine = Git2Engine::open(dir.path()).unwrap();
-        let rows = engine.graph(2).unwrap();
+        let rows = engine.graph(2, 0).unwrap().commits;
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].hash, third.to_string());
         assert_eq!(rows[1].hash, second.to_string());
@@ -3513,7 +3656,67 @@ mod tests {
     fn graph_unborn_is_empty() {
         let (dir, _repo) = init_repo();
         let mut engine = Git2Engine::open(dir.path()).unwrap();
-        assert!(engine.graph(10).unwrap().is_empty());
+        let page = engine.graph(10, 0).unwrap();
+        assert!(page.commits.is_empty());
+        assert!(!page.has_more);
+        assert_eq!(page.total, Some(0));
+    }
+
+    #[test]
+    fn graph_pages_and_caches_total() {
+        let (dir, repo) = init_repo();
+        for index in 0..5 {
+            write_file(dir.path(), "a.txt", &format!("line {index}\n"));
+            commit_all(&repo, &format!("commit {index}"));
+        }
+        let mut engine = Git2Engine::open(dir.path()).unwrap();
+
+        let first = engine.graph(2, 0).unwrap();
+        assert_eq!(first.commits.len(), 2);
+        assert!(first.has_more);
+        assert_eq!(first.total, Some(5));
+        assert_eq!(engine.graph_total_recomputes, 1);
+
+        let second = engine.graph(2, 0).unwrap();
+        assert_eq!(second.total, Some(5));
+        assert_eq!(second.commits, first.commits);
+        assert_eq!(engine.graph_total_recomputes, 1);
+
+        let second_page = engine.graph(2, 2).unwrap();
+        assert_eq!(second_page.commits.len(), 2);
+        assert!(second_page.has_more);
+        assert_eq!(second_page.total, None);
+
+        let last_page = engine.graph(2, 4).unwrap();
+        assert_eq!(last_page.commits.len(), 1);
+        assert!(!last_page.has_more);
+        assert_eq!(last_page.total, None);
+        assert_eq!(engine.graph_total_recomputes, 1);
+
+        let beyond = engine.graph(2, 10).unwrap();
+        assert!(beyond.commits.is_empty());
+        assert!(!beyond.has_more);
+        assert_eq!(beyond.total, None);
+    }
+
+    #[test]
+    fn graph_paged_merge_rows_match_full_graph() {
+        let dir = crate::git::test_support::repo_with_merge_graph();
+        let mut engine = Git2Engine::open(dir.path()).unwrap();
+        let full = engine.graph(10, 0).unwrap();
+        assert_eq!(full.commits.len(), 3);
+        assert!(!full.has_more);
+        assert_eq!(full.total, Some(3));
+
+        let mut paged = Vec::new();
+        for skip in 0..3 {
+            let page = engine.graph(1, skip).unwrap();
+            assert_eq!(page.commits.len(), 1);
+            assert_eq!(page.has_more, skip < 2);
+            assert_eq!(page.total, if skip == 0 { Some(3) } else { None });
+            paged.extend(page.commits);
+        }
+        assert_eq!(paged, full.commits);
     }
 
     #[test]
@@ -3564,7 +3767,7 @@ mod tests {
         let after = commit_all(&repo, "after merge");
 
         let mut engine = Git2Engine::open(dir.path()).unwrap();
-        let rows = engine.graph(10).unwrap();
+        let rows = engine.graph(10, 0).unwrap().commits;
         assert_eq!(rows.len(), 4);
         assert_eq!(rows[0].hash, after.to_string());
         assert_eq!(rows[1].hash, merge_commit.to_string());
@@ -3638,7 +3841,7 @@ mod tests {
             .unwrap();
 
         let mut engine = Git2Engine::open(dir.path()).unwrap();
-        let rows = engine.graph(10).unwrap();
+        let rows = engine.graph(10, 0).unwrap().commits;
         let head_row = rows
             .iter()
             .find(|row| row.hash == second.to_string())
@@ -4021,15 +4224,146 @@ mod tests {
             "1234567890abcdef1234567890abcdef12345678\n",
         )
         .unwrap();
+        fs::write(rebase_dir.join("msgnum"), "2\n").unwrap();
+        fs::write(rebase_dir.join("end"), "3\n").unwrap();
         match engine.op_state().unwrap() {
-            RepoOpState::Rebasing { source, target } => {
+            RepoOpState::Rebasing { source, target, step, total } => {
                 assert_eq!(source, "1234567");
                 assert_eq!(target, "feature");
+                assert_eq!(step, 2);
+                assert_eq!(total, Some(3));
             }
             other => panic!("expected rebasing state, got {other:?}"),
         }
         fs::remove_dir_all(&rebase_dir).unwrap();
         assert_eq!(engine.op_state().unwrap(), RepoOpState::None);
+
+        let apply_dir = repo.path().join("rebase-apply");
+        fs::create_dir_all(&apply_dir).unwrap();
+        fs::write(apply_dir.join("head-name"), "refs/heads/applied\n").unwrap();
+        fs::write(
+            apply_dir.join("onto"),
+            "abcdef1234567890abcdef1234567890abcdef12\n",
+        )
+        .unwrap();
+        fs::write(apply_dir.join("next"), "1\n").unwrap();
+        fs::write(apply_dir.join("last"), "4\n").unwrap();
+        match engine.op_state().unwrap() {
+            RepoOpState::Rebasing { source, target, step, total } => {
+                assert_eq!(source, "abcdef1");
+                assert_eq!(target, "applied");
+                assert_eq!(step, 1);
+                assert_eq!(total, Some(4));
+            }
+            other => panic!("expected rebasing state, got {other:?}"),
+        }
+        fs::remove_dir_all(&apply_dir).unwrap();
+        assert_eq!(engine.op_state().unwrap(), RepoOpState::None);
+    }
+
+    #[test]
+    fn op_state_detects_cherry_pick_and_revert() {
+        let (dir, repo) = init_repo();
+        write_file(dir.path(), "a.txt", "base\n");
+        commit_all(&repo, "base");
+        let branch = repo.head().unwrap().shorthand().unwrap().to_string();
+        let mut engine = Git2Engine::open(dir.path()).unwrap();
+
+        let cherry_oid = "1234567890abcdef1234567890abcdef12345678";
+        fs::write(repo.path().join("CHERRY_PICK_HEAD"), format!("{cherry_oid}\n")).unwrap();
+        match engine.op_state().unwrap() {
+            RepoOpState::CherryPick { source, target } => {
+                assert_eq!(source, "1234567");
+                assert_eq!(target, branch);
+            }
+            other => panic!("expected cherry-pick state, got {other:?}"),
+        }
+        fs::write(repo.path().join("MERGE_MSG"), "cherry picked from commit abc\n").unwrap();
+        assert!(matches!(
+            engine.op_state().unwrap(),
+            RepoOpState::CherryPick { source, .. } if source == "1234567"
+        ));
+        fs::remove_file(repo.path().join("CHERRY_PICK_HEAD")).unwrap();
+        fs::remove_file(repo.path().join("MERGE_MSG")).unwrap();
+        assert_eq!(engine.op_state().unwrap(), RepoOpState::None);
+
+        let revert_oid = "abcdef1234567890abcdef1234567890abcdef12";
+        fs::write(repo.path().join("REVERT_HEAD"), format!("{revert_oid}\n")).unwrap();
+        match engine.op_state().unwrap() {
+            RepoOpState::Revert { source, target } => {
+                assert_eq!(source, "abcdef1");
+                assert_eq!(target, branch);
+            }
+            other => panic!("expected revert state, got {other:?}"),
+        }
+        fs::remove_file(repo.path().join("REVERT_HEAD")).unwrap();
+        assert_eq!(engine.op_state().unwrap(), RepoOpState::None);
+
+        repo.set_head_detached(repo.head().unwrap().target().unwrap())
+            .unwrap();
+        fs::write(repo.path().join("CHERRY_PICK_HEAD"), format!("{cherry_oid}\n")).unwrap();
+        match engine.op_state().unwrap() {
+            RepoOpState::CherryPick { source, target } => {
+                assert_eq!(source, "1234567");
+                assert!(target.starts_with("HEAD@"));
+            }
+            other => panic!("expected cherry-pick state, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn snapshot_conflicts_and_entries_are_from_same_index_read() {
+        let (dir, repo) = init_repo();
+        write_file(dir.path(), "conflict.txt", "base\n");
+        let base = commit_all(&repo, "base");
+        let main_branch = repo.head().unwrap().shorthand().unwrap().to_string();
+        repo.branch("other", &repo.find_commit(base).unwrap(), false)
+            .unwrap();
+
+        write_file(dir.path(), "conflict.txt", "ours\n");
+        commit_all(&repo, "ours");
+
+        repo.set_head("refs/heads/other").unwrap();
+        let mut checkout = git2::build::CheckoutBuilder::new();
+        checkout.force();
+        repo.checkout_head(Some(&mut checkout)).unwrap();
+        write_file(dir.path(), "conflict.txt", "theirs\n");
+        let theirs = commit_all(&repo, "theirs");
+
+        repo.set_head(&format!("refs/heads/{main_branch}"))
+            .unwrap();
+        let mut checkout = git2::build::CheckoutBuilder::new();
+        checkout.force();
+        repo.checkout_head(Some(&mut checkout)).unwrap();
+        let annotated = repo.find_annotated_commit(theirs).unwrap();
+        let mut merge_options = MergeOptions::new();
+        repo.merge(&[&annotated], Some(&mut merge_options), None)
+            .unwrap();
+
+        let mut engine = Git2Engine::open(dir.path()).unwrap();
+        let snapshot = engine.snapshot().unwrap();
+        let conflict_entries: Vec<&FileStatus> =
+            snapshot.entries.iter().filter(|entry| entry.conflict).collect();
+        assert!(!conflict_entries.is_empty());
+        assert_eq!(snapshot.conflicts.len(), conflict_entries.len());
+        let mut snapshot_paths: Vec<&PathBuf> =
+            snapshot.conflicts.iter().map(|entry| &entry.path).collect();
+        let mut entry_paths: Vec<&PathBuf> =
+            conflict_entries.iter().map(|entry| &entry.path).collect();
+        snapshot_paths.sort();
+        entry_paths.sort();
+        assert_eq!(snapshot_paths, entry_paths);
+        assert!(conflict_entries
+            .iter()
+            .all(|entry| entry.staged.is_none() && entry.unstaged.is_none()));
+        assert!(matches!(
+            snapshot.op_state,
+            RepoOpState::Merging { .. }
+        ));
+        let status = snapshot.status();
+        assert_eq!(status.head, snapshot.head);
+        assert_eq!(status.op_state, snapshot.op_state);
+        assert_eq!(status.conflicts, snapshot.conflicts);
     }
 
     #[test]
@@ -4409,7 +4743,7 @@ mod tests {
             .pull(PullStrategy::Merge, &mut |_| {})
             .unwrap();
         assert_eq!(engine_b.op_state().unwrap(), RepoOpState::None);
-        let rows = engine_b.graph(5).unwrap();
+        let rows = engine_b.graph(5, 0).unwrap().commits;
         assert_eq!(rows[0].parents.len(), 2);
         assert_eq!(rows[0].parents[0], b_local.to_string());
         assert_eq!(rows[0].parents[1], a_remote.to_string());
@@ -4458,7 +4792,7 @@ mod tests {
         assert_eq!(engine_b.op_state().unwrap(), RepoOpState::None);
         let snapshot = engine_b.snapshot().unwrap();
         assert!(snapshot.entries.iter().all(|entry| !entry.conflict));
-        let rows = engine_b.graph(5).unwrap();
+        let rows = engine_b.graph(5, 0).unwrap().commits;
         assert_eq!(rows[0].parents.len(), 2);
         assert_eq!(rows[0].parents[0], b_before.to_string());
         assert_eq!(
@@ -4500,7 +4834,7 @@ mod tests {
         assert_eq!(engine_b.op_state().unwrap(), RepoOpState::None);
         let snapshot = engine_b.snapshot().unwrap();
         assert!(snapshot.entries.iter().all(|entry| !entry.conflict));
-        let rows = engine_b.graph(5).unwrap();
+        let rows = engine_b.graph(5, 0).unwrap().commits;
         assert_eq!(rows[0].hash, b_before.to_string());
         assert_eq!(
             fs::read_to_string(fixture.b_dir.join("base.txt")).unwrap(),
@@ -4528,7 +4862,7 @@ mod tests {
             .pull(PullStrategy::Rebase, &mut |_| {})
             .unwrap();
         assert_eq!(engine_b.op_state().unwrap(), RepoOpState::None);
-        let rows = engine_b.graph(5).unwrap();
+        let rows = engine_b.graph(5, 0).unwrap().commits;
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].parents.len(), 1);
         assert_eq!(rows[0].parents[0], a_remote.to_string());
@@ -4555,7 +4889,7 @@ mod tests {
             .pull(PullStrategy::Rebase, &mut |_| {})
             .unwrap();
         match engine_b.op_state().unwrap() {
-            RepoOpState::Rebasing { source, target } => {
+            RepoOpState::Rebasing { source, target, .. } => {
                 assert_eq!(target, branch);
                 assert_eq!(source, short_hash(&a_remote.to_string()));
             }
@@ -4575,7 +4909,10 @@ mod tests {
             .entries
             .iter()
             .all(|entry| !entry.conflict));
-        assert_eq!(engine_b.graph(5).unwrap()[0].hash, b_before.to_string());
+        assert_eq!(
+            engine_b.graph(5, 0).unwrap().commits[0].hash,
+            b_before.to_string()
+        );
         assert_eq!(
             fs::read_to_string(fixture.b_dir.join("base.txt")).unwrap(),
             "local\n"
@@ -4593,7 +4930,7 @@ mod tests {
         engine_b.stage(Path::new("base.txt")).unwrap();
         engine_b.continue_op().unwrap();
         assert_eq!(engine_b.op_state().unwrap(), RepoOpState::None);
-        let rows = engine_b.graph(10).unwrap();
+        let rows = engine_b.graph(10, 0).unwrap().commits;
         assert_eq!(rows[0].parents.len(), 1);
         assert_eq!(rows[0].parents[0], a_remote.to_string());
         assert_eq!(

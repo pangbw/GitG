@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use super::engine::{GitEngine, GitError, GitErrorKind};
 use super::types::{
-    CommitDetail, DiffArea, FileDiff, GraphRow, Job, JobState, PullStrategy, PushOptions,
+    CommitDetail, DiffArea, FileDiff, GraphPage, Job, JobState, PullStrategy, PushOptions,
     PushOutcome, RepoMeta, Snapshot, SyncProgress,
 };
 
@@ -39,7 +39,7 @@ pub enum RepoEvent {
     },
     Graph {
         r#gen: u64,
-        rows: Vec<GraphRow>,
+        page: Result<GraphPage, GitError>,
     },
     CommitDetail {
         r#gen: u64,
@@ -102,6 +102,7 @@ enum Cmd {
     Graph {
         generation: u64,
         limit: usize,
+        skip: usize,
     },
     CommitDetail {
         generation: u64,
@@ -245,9 +246,13 @@ impl RepoHandle {
         generation
     }
 
-    pub fn graph(&self, limit: usize) -> u64 {
+    pub fn graph(&self, limit: usize, skip: usize) -> u64 {
         let generation = GenCounters::next(&self.gens.graph);
-        self.send(Cmd::Graph { generation, limit });
+        self.send(Cmd::Graph {
+            generation,
+            limit,
+            skip,
+        });
         generation
     }
 
@@ -742,21 +747,22 @@ fn process_command<E: GitEngine>(
                 result,
             });
         }
-        Cmd::Graph { generation, limit } => {
+        Cmd::Graph {
+            generation,
+            limit,
+            skip,
+        } => {
             if stale(generation, GenCounters::latest(&ctx.gens.graph)) {
                 return;
             }
-            let result = engine.graph(limit);
+            let result = engine.graph(limit, skip);
             if stale(generation, GenCounters::latest(&ctx.gens.graph)) {
                 return;
             }
-            match result {
-                Ok(rows) => ctx.emit(RepoEvent::Graph {
-                    r#gen: generation,
-                    rows,
-                }),
-                Err(err) => ctx.emit(RepoEvent::Error(err)),
-            }
+            ctx.emit(RepoEvent::Graph {
+                r#gen: generation,
+                page: result,
+            });
         }
         Cmd::CommitDetail { generation, oid } => {
             if stale(generation, GenCounters::latest(&ctx.gens.commit_detail)) {
@@ -1042,7 +1048,7 @@ pub fn spawn_repo_worker<E: GitEngine + Send + 'static>(engine: E) -> (RepoHandl
 mod tests {
     use super::*;
     use crate::git::types::{
-        BranchInfo, Capabilities, CommitDetail, DiffArea, DiffLine, FileDiff, GraphRow, Hunk,
+        BranchInfo, Capabilities, CommitDetail, DiffArea, DiffLine, FileDiff, GraphPage, Hunk,
         HeadState, RepoMeta, RepoOpState, SyncOp, WorktreeInfo,
     };
     use std::path::Path;
@@ -1057,6 +1063,8 @@ mod tests {
         panic_on_diff: bool,
         fetch_progress: bool,
         snapshot_calls: Option<Arc<AtomicUsize>>,
+        graph_calls: Option<Arc<Mutex<Vec<(usize, usize)>>>>,
+        graph_page: Option<GraphPage>,
     }
 
     impl FakeEngine {
@@ -1068,10 +1076,7 @@ mod tests {
     }
 
     fn empty_snapshot() -> Snapshot {
-        Snapshot {
-            head: HeadState::Unborn,
-            entries: Vec::new(),
-        }
+        Snapshot::new(HeadState::Unborn, Vec::new())
     }
 
     fn fake_diff() -> FileDiff {
@@ -1143,8 +1148,17 @@ mod tests {
             Ok("fake-oid".to_string())
         }
 
-        fn graph(&mut self, _limit: usize) -> Result<Vec<GraphRow>, GitError> {
-            Ok(Vec::new())
+        fn graph(&mut self, limit: usize, skip: usize) -> Result<GraphPage, GitError> {
+            if let Some(calls) = &self.graph_calls {
+                if let Ok(mut calls) = calls.lock() {
+                    calls.push((limit, skip));
+                }
+            }
+            Ok(self.graph_page.clone().unwrap_or(GraphPage {
+                commits: Vec::new(),
+                has_more: false,
+                total: Some(0),
+            }))
         }
 
         fn commit_detail(&mut self, _oid: &str) -> Result<CommitDetail, GitError> {
@@ -1535,6 +1549,31 @@ mod tests {
         .unwrap();
         assert!(rx.try_recv().is_none());
 
+        let graph_stale = GenCounters::next(&gens.graph);
+        let graph_fresh = GenCounters::next(&gens.graph);
+        let page = GraphPage {
+            commits: Vec::new(),
+            has_more: true,
+            total: Some(3),
+        };
+        tx.send(RepoEvent::Graph {
+            r#gen: graph_stale,
+            page: Ok(page.clone()),
+        })
+        .unwrap();
+        tx.send(RepoEvent::Graph {
+            r#gen: graph_fresh,
+            page: Ok(page),
+        })
+        .unwrap();
+        match rx.try_recv() {
+            Some(RepoEvent::Graph { r#gen: event_gen, .. }) => {
+                assert_eq!(event_gen, graph_fresh)
+            }
+            other => panic!("expected fresh graph, got {other:?}"),
+        }
+        assert!(rx.try_recv().is_none());
+
         let meta = RepoMeta {
             op_state: RepoOpState::None,
             worktrees: Vec::new(),
@@ -1560,6 +1599,34 @@ mod tests {
             other => panic!("expected fresh meta, got {other:?}"),
         }
         assert!(rx.try_recv().is_none());
+    }
+
+    #[test]
+    fn graph_query_forwards_paging_and_emits_page() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let page = GraphPage {
+            commits: Vec::new(),
+            has_more: true,
+            total: Some(5),
+        };
+        let engine = FakeEngine {
+            graph_calls: Some(Arc::clone(&calls)),
+            graph_page: Some(page.clone()),
+            ..Default::default()
+        };
+        let (handle, rx) = spawn_repo_worker(engine);
+        let generation = handle.graph(2, 2);
+        assert_eq!(generation, 1);
+        match recv_event(&rx) {
+            RepoEvent::Graph { r#gen, page: result } => {
+                assert_eq!(r#gen, generation);
+                assert_eq!(result, Ok(page));
+            }
+            other => panic!("expected graph event, got {other:?}"),
+        }
+        let recorded = calls.lock().map(|calls| calls.clone()).unwrap_or_default();
+        assert_eq!(recorded, vec![(2, 2)]);
+        handle.shutdown();
     }
 
     #[test]
