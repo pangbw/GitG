@@ -19,14 +19,16 @@ use git2::{
 use super::engine::{GitEngine, GitError, GitErrorKind};
 use super::types::{
     BranchInfo, Capabilities, Change, CommitDetail, CommitFile, DiffArea, DiffLine, DiffLineKind,
-    EntryKind, FileDiff, FileStatus, GraphRow, HeadState, Hunk, PullStrategy, PushOptions,
-    PushOutcome, RefBadge, RefKind, RepoOpState, Snapshot, SyncProgress, WorktreeInfo,
+    EdgeKind, EntryKind, FileDiff, FileStatus, GraphEdge, GraphRow, HeadState, Hunk, PullStrategy,
+    PushOptions, PushOutcome, RefBadge, RefKind, RepoOpState, Snapshot, SyncProgress, WorktreeInfo,
 };
 
 /// [`FileDiff`] 中保留的最大 diff 行数。
 const MAX_DIFF_LINES: usize = 20_000;
 /// 用于检测二进制文件而检查 NUL 的前导字节数。
 const BINARY_SNIFF_BYTES: usize = 8_000;
+/// 提交图中绘制的最大 lane 数。
+const MAX_GRAPH_LANES: usize = 8;
 
 pub struct Git2Engine {
     repo: Repository,
@@ -605,14 +607,101 @@ impl GitEngine for Git2Engine {
             .map_err(git_error)?;
         walk.push(head_oid).map_err(git_error)?;
 
+        let current_branch = self.current_branch_name();
+        for list in badges.values_mut() {
+            list.sort_by(|a, b| {
+                badge_order(a, current_branch.as_deref())
+                    .cmp(&badge_order(b, current_branch.as_deref()))
+            });
+        }
+
+        let mut lanes: Vec<Option<Oid>> = Vec::new();
         let mut rows = Vec::new();
         for oid in walk.take(limit) {
             let oid = oid.map_err(git_error)?;
             let commit = self.repo.find_commit(oid).map_err(git_error)?;
+            let parent_oids: Vec<Oid> = commit.parent_ids().collect();
+            let parents: Vec<String> = parent_oids.iter().map(|parent| parent.to_string()).collect();
             let subject = commit.summary().unwrap_or("").to_string();
             let author = commit.author().name().unwrap_or("").to_string();
-            let parents = commit.parent_ids().map(|parent| parent.to_string()).collect();
             let refs = badges.remove(&oid).unwrap_or_default();
+
+            let lane = match lanes.iter().position(|slot| *slot == Some(oid)) {
+                Some(index) => {
+                    for (other, slot) in lanes.iter_mut().enumerate() {
+                        if other != index && *slot == Some(oid) {
+                            *slot = None;
+                        }
+                    }
+                    index
+                }
+                None => assign_lane(&mut lanes, oid),
+            };
+            if let Some(slot) = lanes.get_mut(lane) {
+                *slot = None;
+            }
+
+            let mut edges: Vec<GraphEdge> = Vec::new();
+            for (index, parent) in parent_oids.iter().copied().enumerate() {
+                if index == 0 {
+                    if let Some(target) = lanes.iter().position(|slot| *slot == Some(parent)) {
+                        push_edge(
+                            &mut edges,
+                            GraphEdge {
+                                from_lane: lane,
+                                to_lane: target,
+                                kind: EdgeKind::MergeIn,
+                            },
+                        );
+                    } else if let Some(slot) = lanes.get_mut(lane) {
+                        *slot = Some(parent);
+                        push_edge(
+                            &mut edges,
+                            GraphEdge {
+                                from_lane: lane,
+                                to_lane: lane,
+                                kind: EdgeKind::Straight,
+                            },
+                        );
+                    } else {
+                        let target = assign_lane(&mut lanes, parent);
+                        push_edge(
+                            &mut edges,
+                            GraphEdge {
+                                from_lane: lane,
+                                to_lane: target,
+                                kind: EdgeKind::BranchOut,
+                            },
+                        );
+                    }
+                } else if let Some(target) =
+                    lanes.iter().position(|slot| *slot == Some(parent))
+                {
+                    push_edge(
+                        &mut edges,
+                        GraphEdge {
+                            from_lane: lane,
+                            to_lane: target,
+                            kind: EdgeKind::MergeIn,
+                        },
+                    );
+                } else {
+                    let target = assign_lane(&mut lanes, parent);
+                    push_edge(
+                        &mut edges,
+                        GraphEdge {
+                            from_lane: lane,
+                            to_lane: target,
+                            kind: EdgeKind::BranchOut,
+                        },
+                    );
+                }
+            }
+
+            while matches!(lanes.last(), Some(None)) {
+                lanes.pop();
+            }
+
             rows.push(GraphRow {
                 hash: oid.to_string(),
                 subject,
@@ -620,8 +709,8 @@ impl GitEngine for Git2Engine {
                 time: commit.time().seconds(),
                 parents,
                 refs,
-                lane: 0,
-                edges: Vec::new(),
+                lane,
+                edges,
             });
         }
         Ok(rows)
@@ -653,6 +742,9 @@ impl GitEngine for Git2Engine {
 
         let mut counts: HashMap<PathBuf, (u32, u32)> = HashMap::new();
         diff.print(DiffFormat::Patch, |delta, _hunk, line| {
+            if delta.flags().contains(DiffFlags::BINARY) {
+                return true;
+            }
             let path = match delta_display_path(&delta) {
                 Some(path) => path,
                 None => return true,
@@ -694,7 +786,12 @@ impl GitEngine for Git2Engine {
             } else {
                 None
             };
-            let (additions, deletions) = counts.get(&path).copied().unwrap_or((0, 0));
+            let binary = delta.flags().contains(DiffFlags::BINARY);
+            let (additions, deletions) = if binary {
+                (0, 0)
+            } else {
+                counts.get(&path).copied().unwrap_or((0, 0))
+            };
             total_additions = total_additions.saturating_add(additions);
             total_deletions = total_deletions.saturating_add(deletions);
             files.push(CommitFile {
@@ -706,11 +803,16 @@ impl GitEngine for Git2Engine {
             });
         }
 
+        let raw_message = match commit.message() {
+            Some(message) => message.to_string(),
+            None => String::from_utf8_lossy(commit.message_bytes()).into_owned(),
+        };
+        let (subject, body) = split_commit_message(&raw_message);
         let author = commit.author();
         Ok(CommitDetail {
             hash: commit.id().to_string(),
-            subject: commit.summary().unwrap_or("").to_string(),
-            body: commit.body().unwrap_or("").to_string(),
+            subject,
+            body,
             author: author.name().unwrap_or("").to_string(),
             email: author.email().unwrap_or("").to_string(),
             time: commit.time().seconds(),
@@ -750,15 +852,10 @@ impl GitEngine for Git2Engine {
             return Ok(file_diff);
         }
 
-        let in_new = new_tree.get_path(&rel).is_ok();
-        let in_old = old_tree
-            .as_ref()
-            .is_some_and(|tree| tree.get_path(&rel).is_ok());
-        if in_new || in_old {
-            Ok(empty_file_diff())
-        } else {
-            Err(path_not_found(&rel))
-        }
+        Err(GitError {
+            kind: GitErrorKind::NotFound,
+            user_message: format!("该提交中没有此文件的改动：{}", rel.display()),
+        })
     }
 
     fn branches(&mut self) -> Result<Vec<BranchInfo>, GitError> {
@@ -988,6 +1085,65 @@ enum ConflictSection {
     Normal,
     Ours,
     Theirs,
+}
+
+fn assign_lane(lanes: &mut Vec<Option<Oid>>, oid: Oid) -> usize {
+    if let Some(index) = lanes.iter().position(|slot| slot.is_none()) {
+        if let Some(slot) = lanes.get_mut(index) {
+            *slot = Some(oid);
+        }
+        return index;
+    }
+    if lanes.len() < MAX_GRAPH_LANES {
+        lanes.push(Some(oid));
+        return lanes.len().saturating_sub(1);
+    }
+    let last = MAX_GRAPH_LANES.saturating_sub(1);
+    if let Some(slot) = lanes.get_mut(last) {
+        *slot = Some(oid);
+    }
+    last
+}
+
+fn push_edge(edges: &mut Vec<GraphEdge>, edge: GraphEdge) {
+    if edges
+        .iter()
+        .any(|existing| existing.from_lane == edge.from_lane && existing.to_lane == edge.to_lane)
+    {
+        return;
+    }
+    edges.push(edge);
+}
+
+fn badge_order(badge: &RefBadge, current_branch: Option<&str>) -> (u8, u8, String) {
+    let kind = match badge.kind {
+        RefKind::Head => 0,
+        RefKind::LocalBranch => 1,
+        RefKind::Remote => 2,
+        RefKind::Tag => 3,
+    };
+    let current = if badge.kind == RefKind::LocalBranch
+        && current_branch == Some(badge.name.as_str())
+    {
+        0
+    } else {
+        1
+    };
+    (kind, current, badge.name.clone())
+}
+
+fn split_commit_message(message: &str) -> (String, String) {
+    let mut lines = message.splitn(2, '\n');
+    let subject = lines
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('\r')
+        .to_string();
+    let rest = lines.next().unwrap_or("");
+    let body = rest
+        .trim_start_matches(|character| character == '\r' || character == '\n')
+        .to_string();
+    (subject, body)
 }
 
 fn git_error(err: git2::Error) -> GitError {
@@ -1867,7 +2023,14 @@ mod tests {
             .iter()
             .any(|badge| badge.kind == RefKind::Head && badge.name == "HEAD"));
         assert_eq!(rows[0].lane, 0);
-        assert!(rows[0].edges.is_empty());
+        assert_eq!(
+            rows[0].edges,
+            vec![GraphEdge {
+                from_lane: 0,
+                to_lane: 0,
+                kind: EdgeKind::Straight,
+            }]
+        );
 
         let first_row = rows
             .iter()
@@ -2305,5 +2468,411 @@ mod tests {
         }
         assert!(snapshot.entries.is_empty());
         handle.shutdown();
+    }
+    fn linear_three_commits() -> (TempDir, Repository, (Oid, Oid, Oid)) {
+        let (dir, repo) = init_repo();
+        write_file(dir.path(), "a.txt", "one\n");
+        let first = commit_all(&repo, "first");
+        write_file(dir.path(), "a.txt", "two\n");
+        let second = commit_all(&repo, "second");
+        write_file(dir.path(), "a.txt", "three\n");
+        let third = commit_all(&repo, "third");
+        (dir, repo, (first, second, third))
+    }
+
+    #[test]
+    fn graph_linear_history_lanes_and_edges() {
+        let (dir, _repo, (first, second, third)) = linear_three_commits();
+        let mut engine = Git2Engine::open(dir.path()).unwrap();
+        let rows = engine.graph(10).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            rows.iter().map(|row| row.hash.as_str()).collect::<Vec<_>>(),
+            vec![third.to_string(), second.to_string(), first.to_string()]
+        );
+        for row in &rows {
+            assert_eq!(row.lane, 0);
+        }
+        let straight = GraphEdge {
+            from_lane: 0,
+            to_lane: 0,
+            kind: EdgeKind::Straight,
+        };
+        assert_eq!(rows[0].edges, vec![straight.clone()]);
+        assert_eq!(rows[1].edges, vec![straight]);
+        assert!(rows[2].edges.is_empty());
+    }
+
+    #[test]
+    fn graph_respects_limit() {
+        let (dir, _repo, (first, second, third)) = linear_three_commits();
+        let mut engine = Git2Engine::open(dir.path()).unwrap();
+        let rows = engine.graph(2).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].hash, third.to_string());
+        assert_eq!(rows[1].hash, second.to_string());
+        assert_ne!(rows[0].hash, first.to_string());
+    }
+
+    #[test]
+    fn graph_unborn_is_empty() {
+        let (dir, _repo) = init_repo();
+        let mut engine = Git2Engine::open(dir.path()).unwrap();
+        assert!(engine.graph(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn graph_merge_commit_lanes_and_branch_edges() {
+        let (dir, repo) = init_repo();
+        write_file(dir.path(), "base.txt", "base\n");
+        let base = commit_all(&repo, "base");
+        let main_branch = repo.head().unwrap().shorthand().unwrap().to_string();
+        repo.branch("b", &repo.find_commit(base).unwrap(), false)
+            .unwrap();
+
+        repo.set_head("refs/heads/b").unwrap();
+        let mut checkout = git2::build::CheckoutBuilder::new();
+        checkout.force();
+        repo.checkout_head(Some(&mut checkout)).unwrap();
+        write_file(dir.path(), "b.txt", "branch\n");
+        let branch_commit = commit_all(&repo, "branch work");
+
+        repo.set_head(&format!("refs/heads/{main_branch}"))
+            .unwrap();
+        let mut checkout = git2::build::CheckoutBuilder::new();
+        checkout.force();
+        repo.checkout_head(Some(&mut checkout)).unwrap();
+        let annotated = repo.find_annotated_commit(branch_commit).unwrap();
+        repo.merge(&[&annotated], None, None).unwrap();
+        let merge_tree_oid = {
+            let mut index = repo.index().unwrap();
+            let oid = index.write_tree().unwrap();
+            index.write().unwrap();
+            oid
+        };
+        let merge_tree = repo.find_tree(merge_tree_oid).unwrap();
+        let signature = Signature::now("Test", "test@example.com").unwrap();
+        let base_commit = repo.find_commit(base).unwrap();
+        let branch_obj = repo.find_commit(branch_commit).unwrap();
+        let merge_commit = repo
+            .commit(
+                Some("HEAD"),
+                &signature,
+                &signature,
+                "merge b",
+                &merge_tree,
+                &[&base_commit, &branch_obj],
+            )
+            .unwrap();
+
+        write_file(dir.path(), "after.txt", "after\n");
+        let after = commit_all(&repo, "after merge");
+
+        let mut engine = Git2Engine::open(dir.path()).unwrap();
+        let rows = engine.graph(10).unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].hash, after.to_string());
+        assert_eq!(rows[1].hash, merge_commit.to_string());
+        assert_eq!(rows[2].hash, branch_commit.to_string());
+        assert_eq!(rows[3].hash, base.to_string());
+
+        // 合并之后的新提交回到 lane 0。
+        assert_eq!(rows[0].lane, 0);
+        assert_eq!(
+            rows[0].edges,
+            vec![GraphEdge {
+                from_lane: 0,
+                to_lane: 0,
+                kind: EdgeKind::Straight,
+            }]
+        );
+
+        // 合并行保持在 lane 0，并分支到 lane 1 上的分支。
+        assert_eq!(rows[1].lane, 0);
+        assert!(rows[1].edges.contains(&GraphEdge {
+            from_lane: 0,
+            to_lane: 0,
+            kind: EdgeKind::Straight,
+        }));
+        assert!(rows[1].edges.contains(&GraphEdge {
+            from_lane: 0,
+            to_lane: 1,
+            kind: EdgeKind::BranchOut,
+        }));
+
+        // 分支提交位于 lane 1，并合并回 lane 0。
+        assert_eq!(rows[2].lane, 1);
+        assert!(rows[2].edges.contains(&GraphEdge {
+            from_lane: 1,
+            to_lane: 0,
+            kind: EdgeKind::MergeIn,
+        }));
+
+        // 根提交回到 lane 0 且没有边。
+        assert_eq!(rows[3].lane, 0);
+        assert!(rows[3].edges.is_empty());
+
+        let detail = engine.commit_detail(&merge_commit.to_string()).unwrap();
+        assert_eq!(
+            detail.parents,
+            vec![base.to_string(), branch_commit.to_string()]
+        );
+    }
+
+    #[test]
+    fn graph_ref_badges_are_ordered_and_located() {
+        let (dir, repo) = init_repo();
+        write_file(dir.path(), "a.txt", "one\n");
+        let first = commit_all(&repo, "first");
+        let current_branch = repo.head().unwrap().shorthand().unwrap().to_string();
+        repo.branch("feature", &repo.find_commit(first).unwrap(), false)
+            .unwrap();
+        repo.tag_lightweight("v0.0", &repo.find_object(first, None).unwrap(), false)
+            .unwrap();
+
+        write_file(dir.path(), "a.txt", "two\n");
+        let second = commit_all(&repo, "second");
+        repo.branch("other", &repo.find_commit(second).unwrap(), false)
+            .unwrap();
+        repo.reference("refs/remotes/origin/main", second, true, "test")
+            .unwrap();
+        let second_obj = repo.find_object(second, None).unwrap();
+        repo.tag_lightweight("v0.1", &second_obj, false).unwrap();
+        let signature = Signature::now("Test", "test@example.com").unwrap();
+        repo.tag("v0.2", &second_obj, &signature, "annotated tag", false)
+            .unwrap();
+
+        let mut engine = Git2Engine::open(dir.path()).unwrap();
+        let rows = engine.graph(10).unwrap();
+        let head_row = rows
+            .iter()
+            .find(|row| row.hash == second.to_string())
+            .unwrap();
+        assert_eq!(
+            head_row.refs.first(),
+            Some(&RefBadge {
+                name: "HEAD".to_string(),
+                kind: RefKind::Head,
+            })
+        );
+        let local: Vec<&RefBadge> = head_row
+            .refs
+            .iter()
+            .filter(|badge| badge.kind == RefKind::LocalBranch)
+            .collect();
+        assert!(local.iter().any(|badge| badge.name == current_branch));
+        assert!(local.iter().any(|badge| badge.name == "other"));
+        assert_eq!(
+            local.first().map(|badge| badge.name.as_str()),
+            Some(current_branch.as_str())
+        );
+        assert!(head_row
+            .refs
+            .iter()
+            .any(|badge| badge.kind == RefKind::Remote && badge.name == "origin/main"));
+        assert!(head_row
+            .refs
+            .iter()
+            .any(|badge| badge.kind == RefKind::Tag && badge.name == "#v0.1"));
+        assert!(head_row
+            .refs
+            .iter()
+            .any(|badge| badge.kind == RefKind::Tag && badge.name == "#v0.2"));
+        let ranks: Vec<u8> = head_row
+            .refs
+            .iter()
+            .map(|badge| match badge.kind {
+                RefKind::Head => 0,
+                RefKind::LocalBranch => 1,
+                RefKind::Remote => 2,
+                RefKind::Tag => 3,
+            })
+            .collect();
+        assert!(ranks.windows(2).all(|pair| pair[0] <= pair[1]));
+
+        let first_row = rows
+            .iter()
+            .find(|row| row.hash == first.to_string())
+            .unwrap();
+        assert!(first_row
+            .refs
+            .iter()
+            .any(|badge| badge.kind == RefKind::LocalBranch && badge.name == "feature"));
+        assert!(first_row
+            .refs
+            .iter()
+            .any(|badge| badge.kind == RefKind::Tag && badge.name == "#v0.0"));
+    }
+
+    #[test]
+    fn commit_detail_covers_renames_adds_deletes_binary_and_message() {
+        let (dir, repo) = init_repo();
+        write_file(dir.path(), "old.txt", "line one\nline two\n");
+        write_file(dir.path(), "remove_me.txt", "gone\n");
+        let root = commit_all(&repo, "root subject\n\nroot body line");
+        let mut engine = Git2Engine::open(dir.path()).unwrap();
+
+        let root_detail = engine.commit_detail(&root.to_string()).unwrap();
+        assert_eq!(root_detail.hash, root.to_string());
+        assert_eq!(root_detail.subject, "root subject");
+        assert_eq!(root_detail.body, "root body line");
+        assert!(root_detail.parents.is_empty());
+        assert_eq!(root_detail.author, "Test");
+        assert_eq!(root_detail.email, "test@example.com");
+        assert!(root_detail.time > 0);
+        assert_eq!(root_detail.files.len(), 2);
+        for file in &root_detail.files {
+            assert_eq!(file.kind, EntryKind::New);
+            assert!(file.old_path.is_none());
+        }
+        let old_file = root_detail
+            .files
+            .iter()
+            .find(|file| file.path == PathBuf::from("old.txt"))
+            .unwrap();
+        assert_eq!(old_file.additions, 2);
+        assert_eq!(old_file.deletions, 0);
+        assert_eq!(
+            root_detail.additions,
+            root_detail.files.iter().map(|file| file.additions).sum::<u32>()
+        );
+        assert_eq!(root_detail.deletions, 0);
+
+        fs::rename(dir.path().join("old.txt"), dir.path().join("new.txt")).unwrap();
+        fs::remove_file(dir.path().join("remove_me.txt")).unwrap();
+        write_file(dir.path(), "added.txt", "brand new\nline 2\nline 3\n");
+        fs::write(dir.path().join("binary.bin"), b"\x00\x01\x02binary").unwrap();
+        {
+            let mut index = repo.index().unwrap();
+            index.remove_path(Path::new("old.txt")).unwrap();
+            index.remove_path(Path::new("remove_me.txt")).unwrap();
+            index.add_path(Path::new("new.txt")).unwrap();
+            index.add_path(Path::new("added.txt")).unwrap();
+            index.add_path(Path::new("binary.bin")).unwrap();
+            index.write().unwrap();
+        }
+        let second = commit_all(&repo, "second subject\n\nsecond body\nline two");
+
+        let detail = engine.commit_detail(&second.to_string()).unwrap();
+        assert_eq!(detail.subject, "second subject");
+        assert_eq!(detail.body, "second body\nline two");
+        assert_eq!(detail.parents, vec![root.to_string()]);
+
+        let renamed = detail
+            .files
+            .iter()
+            .find(|file| file.path == PathBuf::from("new.txt"))
+            .unwrap();
+        assert_eq!(renamed.kind, EntryKind::Renamed);
+        assert_eq!(renamed.old_path, Some(PathBuf::from("old.txt")));
+        assert_eq!(renamed.additions, 0);
+        assert_eq!(renamed.deletions, 0);
+
+        let added = detail
+            .files
+            .iter()
+            .find(|file| file.path == PathBuf::from("added.txt"))
+            .unwrap();
+        assert_eq!(added.kind, EntryKind::New);
+        assert_eq!(added.additions, 3);
+
+        let deleted = detail
+            .files
+            .iter()
+            .find(|file| file.path == PathBuf::from("remove_me.txt"))
+            .unwrap();
+        assert_eq!(deleted.kind, EntryKind::Deleted);
+        assert_eq!(deleted.deletions, 1);
+
+        let binary = detail
+            .files
+            .iter()
+            .find(|file| file.path == PathBuf::from("binary.bin"))
+            .unwrap();
+        assert_eq!(binary.additions, 0);
+        assert_eq!(binary.deletions, 0);
+
+        let total_additions: u32 = detail.files.iter().map(|file| file.additions).sum();
+        let total_deletions: u32 = detail.files.iter().map(|file| file.deletions).sum();
+        assert_eq!(detail.additions, total_additions);
+        assert_eq!(detail.deletions, total_deletions);
+
+        let err = engine.commit_detail(&"0".repeat(40)).unwrap_err();
+        assert_eq!(err.kind, GitErrorKind::NotFound);
+    }
+
+    #[test]
+    fn commit_diff_handles_root_normal_rename_and_missing_paths() {
+        let (dir, repo) = init_repo();
+        write_file(dir.path(), "a.txt", "one\ntwo\n");
+        write_file(dir.path(), "keep.txt", "keep\n");
+        let root = commit_all(&repo, "root");
+        let mut engine = Git2Engine::open(dir.path()).unwrap();
+
+        let root_diff = engine
+            .commit_diff(&root.to_string(), Path::new("a.txt"))
+            .unwrap();
+        assert!(!root_diff.binary);
+        assert_eq!(root_diff.old_path, None);
+        assert_eq!(root_diff.additions, 2);
+        assert_eq!(root_diff.deletions, 0);
+        let root_lines: Vec<&DiffLine> = root_diff
+            .hunks
+            .iter()
+            .flat_map(|hunk| &hunk.lines)
+            .collect();
+        assert_eq!(root_lines.len(), 2);
+        assert!(root_lines
+            .iter()
+            .all(|line| line.kind == DiffLineKind::Add));
+        assert_eq!(root_lines[0].content, "one");
+
+        write_file(dir.path(), "a.txt", "one\nTWO\n");
+        let second = commit_all(&repo, "modify a");
+        let second_diff = engine
+            .commit_diff(&second.to_string(), Path::new("a.txt"))
+            .unwrap();
+        assert_eq!(second_diff.additions, 1);
+        assert_eq!(second_diff.deletions, 1);
+        let lines: Vec<&DiffLine> = second_diff
+            .hunks
+            .iter()
+            .flat_map(|hunk| &hunk.lines)
+            .collect();
+        assert!(lines
+            .iter()
+            .any(|line| line.kind == DiffLineKind::Add && line.content == "TWO"));
+        assert!(lines
+            .iter()
+            .any(|line| line.kind == DiffLineKind::Del && line.content == "two"));
+
+        fs::rename(dir.path().join("a.txt"), dir.path().join("renamed.txt")).unwrap();
+        {
+            let mut index = repo.index().unwrap();
+            index.remove_path(Path::new("a.txt")).unwrap();
+            index.add_path(Path::new("renamed.txt")).unwrap();
+            index.write().unwrap();
+        }
+        let rename_commit = commit_all(&repo, "rename a");
+        let rename_diff = engine
+            .commit_diff(&rename_commit.to_string(), Path::new("renamed.txt"))
+            .unwrap();
+        assert_eq!(rename_diff.old_path, Some(PathBuf::from("a.txt")));
+        assert!(rename_diff.hunks.is_empty());
+        assert_eq!(rename_diff.additions, 0);
+        assert_eq!(rename_diff.deletions, 0);
+
+        let unchanged = engine
+            .commit_diff(&second.to_string(), Path::new("keep.txt"))
+            .unwrap_err();
+        assert_eq!(unchanged.kind, GitErrorKind::NotFound);
+        let missing = engine
+            .commit_diff(&second.to_string(), Path::new("nope.txt"))
+            .unwrap_err();
+        assert_eq!(missing.kind, GitErrorKind::NotFound);
+        let bad_oid = engine
+            .commit_diff(&"0".repeat(40), Path::new("a.txt"))
+            .unwrap_err();
+        assert_eq!(bad_oid.kind, GitErrorKind::NotFound);
     }
 }

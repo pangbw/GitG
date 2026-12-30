@@ -1434,7 +1434,7 @@ mod tests {
 
         handle.snapshot();
         let _ = recv_event(&rx);
-        assert!(count.load(Ordering::SeqCst) >= 1);
+        assert!(wait_until(|| count.load(Ordering::SeqCst) >= 1));
         handle.shutdown();
     }
 
