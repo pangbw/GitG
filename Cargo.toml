@@ -1,0 +1,12 @@
+[package]
+name = "gitg"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "A lightweight Git GUI built with Rust and the CPUI framework"
+license = "MIT"
+repository = "https://github.com/boyPBW/GitG"
+readme = "README.md"
+
+[dependencies]
+cpui = "0.4.3"

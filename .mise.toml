@@ -1,0 +1,3 @@
+[tools]
+# CPUI requires Rust 1.89+.
+rust = "1.89.0"

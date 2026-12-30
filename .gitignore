@@ -1,0 +1,10 @@
+# Build artifacts
+/target/
+
+# Cargo lock backups
+**/*.rs.bk
+
+# OS / editor files
+.DS_Store
+.idea/
+.vscode/
