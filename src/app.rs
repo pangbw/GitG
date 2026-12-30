@@ -3,7 +3,9 @@ use std::time::{Duration, Instant};
 
 use cpui::{App, Key, Shortcut, Ui};
 
-use crate::git::types::{EntryKind, GraphRow, HeadState, Job, JobState, Snapshot};
+use crate::git::types::{
+    CommitDetail, DiffArea, EntryKind, FileDiff, GraphRow, HeadState, Job, JobState, Snapshot,
+};
 use crate::git::worker::{EventRx, OpKind, OpOutcome, RepoEvent, RepoHandle};
 
 /// toast 保持可见的时长。
@@ -43,6 +45,27 @@ impl Toast {
     }
 }
 
+/// 底部抽屉当前检查的对象。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum CurrentObject {
+    Commit { oid: String },
+    Change { section: ListSection, path: PathBuf },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DiffMode {
+    #[default]
+    Unified,
+    Split,
+}
+
+/// 标识抽屉当前期望显示的 diff。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum DiffKey {
+    Commit { oid: String, path: PathBuf },
+    Change { section: ListSection, path: PathBuf },
+}
+
 /// 一个已打开仓库及其 worker 连接。
 pub struct RepoSession {
     pub path: PathBuf,
@@ -52,6 +75,11 @@ pub struct RepoSession {
     pub snapshot: Option<Snapshot>,
     pub graph: Vec<GraphRow>,
     pub graph_loading: bool,
+    pub detail: Option<CommitDetail>,
+    pub detail_oid: Option<String>,
+    pub drawer_file: Option<PathBuf>,
+    pub drawer_diff: Option<FileDiff>,
+    pub drawer_diff_key: Option<DiffKey>,
     pub active_job: Option<Job>,
     pub worker_dead: bool,
 }
@@ -116,6 +144,11 @@ pub struct ViewState {
     pub commit_input_focused: bool,
     /// 图视图中选中的提交行。
     pub selected_commit: Option<String>,
+    pub current_object: Option<CurrentObject>,
+    pub drawer_height: f32,
+    pub drawer_collapsed: bool,
+    pub diff_mode: DiffMode,
+    pub commit_file: Option<PathBuf>,
 }
 
 impl Default for ViewState {
@@ -128,6 +161,11 @@ impl Default for ViewState {
             toast: None,
             commit_input_focused: false,
             selected_commit: None,
+            current_object: None,
+            drawer_height: 272.0,
+            drawer_collapsed: false,
+            diff_mode: DiffMode::Unified,
+            commit_file: None,
         }
     }
 }
@@ -179,6 +217,11 @@ impl GitGApp {
             snapshot: None,
             graph: Vec::new(),
             graph_loading: true,
+            detail: None,
+            detail_oid: None,
+            drawer_file: None,
+            drawer_diff: None,
+            drawer_diff_key: None,
             active_job: None,
             worker_dead: false,
         };
@@ -223,10 +266,21 @@ impl GitGApp {
                     let head_changed = old_head
                         .as_ref()
                         .is_some_and(|head| head != &snapshot.head);
+                    let head_state = snapshot.head.clone();
                     session.snapshot = Some(snapshot);
-                    if let Some(snapshot) = &session.snapshot {
-                        let rows = flatten_rows(snapshot);
-                        repair_view_rows(view, &rows);
+                    let rows = session
+                        .snapshot
+                        .as_ref()
+                        .map(flatten_rows)
+                        .unwrap_or_default();
+                    repair_view_rows(view, &rows);
+                    repair_current_object(view, &rows);
+                    if view.current_object.is_none() {
+                        if let HeadState::Normal { oid, .. } = &head_state {
+                            view.current_object = Some(CurrentObject::Commit {
+                                oid: oid.clone(),
+                            });
+                        }
                     }
                     if head_changed {
                         session.graph_loading = true;
@@ -237,6 +291,83 @@ impl GitGApp {
                     session.graph = rows;
                     session.graph_loading = false;
                     repair_selected_commit(view, &session.graph);
+                    let commit_missing = matches!(
+                        &view.current_object,
+                        Some(CurrentObject::Commit { oid })
+                            if !session.graph.iter().any(|row| row.hash == *oid)
+                    );
+                    if commit_missing {
+                        view.current_object = view
+                            .selected_commit
+                            .clone()
+                            .map(|oid| CurrentObject::Commit { oid });
+                    }
+                    if view.current_object.is_none() {
+                        if let Some(oid) = &view.selected_commit {
+                            view.current_object =
+                                Some(CurrentObject::Commit { oid: oid.clone() });
+                        }
+                    }
+                }
+                RepoEvent::CommitDetail { oid, result, .. } => {
+                    let active = matches!(
+                        &view.current_object,
+                        Some(CurrentObject::Commit { oid: current }) if current == &oid
+                    ) && session.detail_oid.as_deref() == Some(oid.as_str());
+                    if active {
+                        match result {
+                            Ok(detail) => session.detail = Some(detail),
+                            Err(err) => {
+                                session.detail = None;
+                                view.toast = Some(Toast::error(err.user_message));
+                            }
+                        }
+                    }
+                }
+                RepoEvent::CommitDiff {
+                    oid, path, result, ..
+                } => {
+                    let key = diff_key_for_commit(&oid, &path);
+                    let active = matches!(
+                        &view.current_object,
+                        Some(CurrentObject::Commit { oid: current }) if current == &oid
+                    ) && view.commit_file.as_ref() == Some(&path)
+                        && diff_key_matches(session.drawer_diff_key.as_ref(), &key);
+                    if active {
+                        match result {
+                            Ok(diff) => {
+                                session.drawer_file = Some(path);
+                                session.drawer_diff = Some(diff);
+                            }
+                            Err(err) => {
+                                session.drawer_diff = None;
+                                view.toast = Some(Toast::error(err.user_message));
+                            }
+                        }
+                    }
+                }
+                RepoEvent::Diff {
+                    path, area, result, ..
+                } => {
+                    let section = section_for_diff_area(area);
+                    let key = diff_key_for_change(section, &path);
+                    let active = matches!(
+                        &view.current_object,
+                        Some(CurrentObject::Change { section: current_section, path: current_path })
+                            if *current_section == section && *current_path == path
+                    ) && diff_key_matches(session.drawer_diff_key.as_ref(), &key);
+                    if active {
+                        match result {
+                            Ok(diff) => {
+                                session.drawer_file = Some(path);
+                                session.drawer_diff = Some(diff);
+                            }
+                            Err(err) => {
+                                session.drawer_diff = None;
+                                view.toast = Some(Toast::error(err.user_message));
+                            }
+                        }
+                    }
                 }
                 RepoEvent::Job(job) => {
                     if job.state == JobState::Finished {
@@ -267,6 +398,7 @@ impl GitGApp {
                                 let rows = flatten_rows(snapshot);
                                 if let Some(focus) = view.focus.as_ref() {
                                     view.selected = space_target_after_stage(&rows, focus);
+                                    view.current_object = current_object_from_selection(view);
                                 }
                             }
                         }
@@ -285,6 +417,83 @@ impl GitGApp {
         }
     }
 
+    fn sync_drawer_requests(&mut self) {
+        let Self { repo, view } = self;
+        let Some(session) = repo.as_mut() else {
+            return;
+        };
+        if session.worker_dead {
+            return;
+        }
+
+        match view.current_object.clone() {
+            Some(CurrentObject::Commit { oid }) => {
+                if session.detail_oid.as_deref() != Some(oid.as_str()) {
+                    session.detail = None;
+                    session.detail_oid = Some(oid.clone());
+                    session.drawer_diff = None;
+                    session.drawer_diff_key = None;
+                    session.drawer_file = None;
+                    session.handle.commit_detail(oid);
+                    return;
+                }
+
+                match &session.detail {
+                    Some(detail) => {
+                        let file_valid = view.commit_file.as_ref().is_some_and(|path| {
+                            detail.files.iter().any(|file| file.path == *path)
+                        });
+                        if !file_valid {
+                            view.commit_file =
+                                detail.files.first().map(|file| file.path.clone());
+                        }
+                        session.drawer_file = view.commit_file.clone();
+                        match view.commit_file.clone() {
+                            Some(path) => {
+                                let key = diff_key_for_commit(&oid, &path);
+                                if session.drawer_diff_key.as_ref() != Some(&key) {
+                                    session.drawer_diff_key = Some(key);
+                                    session.drawer_diff = None;
+                                    session.handle.commit_diff(oid.clone(), path);
+                                }
+                            }
+                            None => {
+                                session.drawer_diff = None;
+                                session.drawer_diff_key = None;
+                            }
+                        }
+                    }
+                    None => {
+                        session.drawer_diff = None;
+                        session.drawer_diff_key = None;
+                    }
+                }
+            }
+            Some(CurrentObject::Change { section, path }) => {
+                if session.detail.is_some() || session.detail_oid.is_some() {
+                    session.detail = None;
+                    session.detail_oid = None;
+                }
+                let key = diff_key_for_change(section, &path);
+                if session.drawer_diff_key.as_ref() != Some(&key) {
+                    session.drawer_diff_key = Some(key);
+                    session.drawer_diff = None;
+                    session.drawer_file = Some(path.clone());
+                    session
+                        .handle
+                        .diff(path, diff_area_for_section(section));
+                }
+            }
+            None => {
+                session.detail = None;
+                session.detail_oid = None;
+                session.drawer_file = None;
+                session.drawer_diff = None;
+                session.drawer_diff_key = None;
+            }
+        }
+    }
+
     fn handle_keyboard(&mut self, ui: &mut Ui<'_>) {
         if ui.take_key(Key::Escape) {
             if self.is_editing() {
@@ -292,6 +501,8 @@ impl GitGApp {
                 self.view.commit_input_focused = false;
             } else {
                 self.view.selected = None;
+                self.view.current_object =
+                    escape_current_object(self.view.selected_commit.as_deref());
             }
             return;
         }
@@ -323,9 +534,11 @@ impl GitGApp {
             || ui.shortcut_pressed(Shortcut::new('k').shift());
         if next_row {
             self.view.selected = move_selection(&rows, self.view.selected.as_ref(), 1);
+            self.view.current_object = current_object_from_selection(&self.view);
         }
         if previous_row {
             self.view.selected = move_selection(&rows, self.view.selected.as_ref(), -1);
+            self.view.current_object = current_object_from_selection(&self.view);
         }
 
         if ui.take_key(Key::Down) {
@@ -372,7 +585,9 @@ impl App for GitGApp {
         }
 
         self.handle_keyboard(ui);
+        self.sync_drawer_requests();
         crate::ui::render(ui, self);
+        self.sync_drawer_requests();
 
         if let Some(toast) = &self.view.toast {
             let remaining = TOAST_DURATION.saturating_sub(toast.at.elapsed());
@@ -454,6 +669,82 @@ pub fn try_submit_commit(view: &mut ViewState, snapshot: &Snapshot, handle: &Rep
     }
     handle.commit(view.commit_message.clone());
     true
+}
+
+pub fn select_commit_object(oid: &str) -> CurrentObject {
+    CurrentObject::Commit {
+        oid: oid.to_string(),
+    }
+}
+
+pub fn select_change_object(section: ListSection, path: &Path) -> CurrentObject {
+    CurrentObject::Change {
+        section,
+        path: path.to_path_buf(),
+    }
+}
+
+pub fn escape_current_object(selected_commit: Option<&str>) -> Option<CurrentObject> {
+    selected_commit.map(|oid| CurrentObject::Commit {
+        oid: oid.to_string(),
+    })
+}
+
+pub fn diff_area_for_section(section: ListSection) -> DiffArea {
+    match section {
+        ListSection::Conflict => DiffArea::Conflict,
+        ListSection::Staged => DiffArea::Staged,
+        ListSection::Unstaged => DiffArea::Unstaged,
+    }
+}
+
+pub fn section_for_diff_area(area: DiffArea) -> ListSection {
+    match area {
+        DiffArea::Conflict => ListSection::Conflict,
+        DiffArea::Staged => ListSection::Staged,
+        DiffArea::Unstaged => ListSection::Unstaged,
+    }
+}
+
+pub fn diff_key_for_commit(oid: &str, path: &Path) -> DiffKey {
+    DiffKey::Commit {
+        oid: oid.to_string(),
+        path: path.to_path_buf(),
+    }
+}
+
+pub fn diff_key_for_change(section: ListSection, path: &Path) -> DiffKey {
+    DiffKey::Change {
+        section,
+        path: path.to_path_buf(),
+    }
+}
+
+pub fn diff_key_matches(expected: Option<&DiffKey>, actual: &DiffKey) -> bool {
+    expected == Some(actual)
+}
+
+/// 根据侧边栏选择推导当前对象（或回退到提交）。
+pub fn current_object_from_selection(view: &ViewState) -> Option<CurrentObject> {
+    match &view.selected {
+        Some(key) => Some(CurrentObject::Change {
+            section: key.section,
+            path: key.path.clone(),
+        }),
+        None => escape_current_object(view.selected_commit.as_deref()),
+    }
+}
+
+/// 当前 Change 不再存在时回退到选中的提交。
+pub fn repair_current_object(view: &mut ViewState, rows: &[Row]) {
+    if let Some(CurrentObject::Change { section, path }) = &view.current_object {
+        let exists = rows
+            .iter()
+            .any(|row| row.section == *section && row.path == *path);
+        if !exists {
+            view.current_object = escape_current_object(view.selected_commit.as_deref());
+        }
+    }
 }
 
 /// 如果选中的提交仍然存在则保留，否则回退到第一行。
@@ -769,6 +1060,11 @@ mod tests {
             toast: None,
             commit_input_focused: false,
             selected_commit: None,
+            current_object: None,
+            drawer_height: 272.0,
+            drawer_collapsed: false,
+            diff_mode: DiffMode::Unified,
+            commit_file: None,
         };
         repair_view_rows(&mut view, &rows);
         assert!(view.selected.is_none());
@@ -1331,6 +1627,182 @@ mod tests {
         ctx.frame(&mut target, &mut app);
         assert_eq!(app.view.selected_commit.as_deref(), Some(second_hash.as_str()));
 
+        if let Some(session) = &app.repo {
+            session.handle.shutdown();
+        }
+    }
+    #[test]
+    fn current_object_transitions_and_diff_keys() {
+        assert_eq!(
+            select_commit_object("abc"),
+            CurrentObject::Commit {
+                oid: "abc".to_string()
+            }
+        );
+        assert_eq!(
+            select_change_object(ListSection::Unstaged, Path::new("a.txt")),
+            CurrentObject::Change {
+                section: ListSection::Unstaged,
+                path: PathBuf::from("a.txt")
+            }
+        );
+        assert_eq!(
+            escape_current_object(Some("abc")),
+            Some(CurrentObject::Commit {
+                oid: "abc".to_string()
+            })
+        );
+        assert_eq!(escape_current_object(None), None);
+
+        let mut view = ViewState::default();
+        view.selected = Some(key(ListSection::Staged, "b.txt"));
+        assert_eq!(
+            current_object_from_selection(&view),
+            Some(CurrentObject::Change {
+                section: ListSection::Staged,
+                path: PathBuf::from("b.txt")
+            })
+        );
+        view.selected = None;
+        view.selected_commit = Some("abc".to_string());
+        assert_eq!(
+            current_object_from_selection(&view),
+            Some(CurrentObject::Commit {
+                oid: "abc".to_string()
+            })
+        );
+
+        let rows = flatten_rows(&sample_snapshot());
+        view.current_object = Some(CurrentObject::Change {
+            section: ListSection::Unstaged,
+            path: PathBuf::from("missing.txt"),
+        });
+        repair_current_object(&mut view, &rows);
+        assert_eq!(
+            view.current_object,
+            Some(CurrentObject::Commit {
+                oid: "abc".to_string()
+            })
+        );
+        view.current_object = Some(CurrentObject::Change {
+            section: ListSection::Unstaged,
+            path: PathBuf::from("untracked.txt"),
+        });
+        repair_current_object(&mut view, &rows);
+        assert_eq!(
+            view.current_object,
+            Some(CurrentObject::Change {
+                section: ListSection::Unstaged,
+                path: PathBuf::from("untracked.txt")
+            })
+        );
+
+        let commit_key = diff_key_for_commit("abc", Path::new("a.txt"));
+        assert!(diff_key_matches(
+            Some(&commit_key),
+            &diff_key_for_commit("abc", Path::new("a.txt"))
+        ));
+        assert!(!diff_key_matches(
+            Some(&commit_key),
+            &diff_key_for_commit("def", Path::new("a.txt"))
+        ));
+        let change_key = diff_key_for_change(ListSection::Staged, Path::new("a.txt"));
+        assert!(diff_key_matches(Some(&change_key), &change_key));
+        assert!(!diff_key_matches(None, &change_key));
+        assert_eq!(
+            diff_area_for_section(ListSection::Conflict),
+            DiffArea::Conflict
+        );
+        assert_eq!(
+            section_for_diff_area(DiffArea::Unstaged),
+            ListSection::Unstaged
+        );
+    }
+
+    fn wait_for(
+        ctx: &mut Context,
+        target: &mut Offscreen,
+        app: &mut GitGApp,
+        mut done: impl FnMut(&GitGApp) -> bool,
+    ) {
+        for _ in 0..400 {
+            ctx.frame(target, app);
+            if done(app) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("condition not reached in time");
+    }
+
+    #[test]
+    fn offscreen_drawer_commit_and_change_diff_modes() {
+        let dir = crate::git::test_support::repo_with_merge_graph();
+        let session = GitGApp::open_session(dir.path()).unwrap();
+        let mut app = GitGApp {
+            repo: Some(session),
+            view: ViewState::default(),
+        };
+        let mut target = test_target();
+        let mut ctx = Context::new(Theme::dark());
+
+        wait_for(&mut ctx, &mut target, &mut app, |app| {
+            app.repo.as_ref().is_some_and(|session| {
+                session.graph.len() == 3
+                    && !session.graph_loading
+                    && session.detail.is_some()
+                    && session.drawer_diff.is_some()
+            })
+        });
+
+        let head_hash = app.repo.as_ref().unwrap().graph[0].hash.clone();
+        assert_eq!(
+            app.repo.as_ref().unwrap().detail_oid.as_deref(),
+            Some(head_hash.as_str())
+        );
+        assert_eq!(app.view.commit_file, Some(PathBuf::from("b.txt")));
+        assert!(matches!(
+            &app.view.current_object,
+            Some(CurrentObject::Commit { oid }) if oid == &head_hash
+        ));
+
+        app.view.diff_mode = DiffMode::Split;
+        ctx.frame(&mut target, &mut app);
+
+        std::fs::write(dir.path().join("base.txt"), "changed\n").unwrap();
+        app.repo.as_ref().unwrap().handle.snapshot();
+        wait_for(&mut ctx, &mut target, &mut app, |app| {
+            app.repo
+                .as_ref()
+                .and_then(|session| session.snapshot.as_ref())
+                .is_some_and(|snapshot| {
+                    snapshot.entries.iter().any(|entry| {
+                        entry.path == PathBuf::from("base.txt") && entry.unstaged.is_some()
+                    })
+                })
+        });
+
+        app.view.current_object = Some(CurrentObject::Change {
+            section: ListSection::Unstaged,
+            path: PathBuf::from("base.txt"),
+        });
+        app.view.selected = Some(RowKey {
+            section: ListSection::Unstaged,
+            path: PathBuf::from("base.txt"),
+        });
+        wait_for(&mut ctx, &mut target, &mut app, |app| {
+            app.repo.as_ref().is_some_and(|session| {
+                session.drawer_diff_key
+                    == Some(DiffKey::Change {
+                        section: ListSection::Unstaged,
+                        path: PathBuf::from("base.txt"),
+                    })
+                    && session.drawer_diff.is_some()
+            })
+        });
+
+        assert_eq!(app.view.diff_mode, DiffMode::Split);
+        ctx.frame(&mut target, &mut app);
         if let Some(session) = &app.repo {
             session.handle.shutdown();
         }

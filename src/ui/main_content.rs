@@ -4,7 +4,7 @@ use cpui::{
     Align, Color, LineCap, Painter, Path, Rect, StrokeStyle, Style, Theme, Ui,
 };
 
-use crate::app::{relative_time, GitGApp, Toast};
+use crate::app::{relative_time, select_commit_object, GitGApp, Toast};
 use crate::git::types::{GraphRow, HeadState, RefBadge, RefKind, Snapshot};
 
 const GRAPH_HEADER_HEIGHT: f32 = 34.0;
@@ -159,13 +159,16 @@ pub fn render(ui: &mut Ui<'_>, app: &mut GitGApp) {
                     }
                 });
                 if let Some(hash) = clicked_commit {
-                    view.selected_commit = Some(hash);
+                    view.selected_commit = Some(hash.clone());
+                    view.current_object = Some(select_commit_object(&hash));
                 }
             }
 
             if filter_clicked {
                 view.toast = Some(Toast::info("筛选：后续版本"));
             }
+
+            super::drawer::render(ui, session, view);
         });
 }
 

@@ -1,3 +1,5 @@
+mod diff_view;
+mod drawer;
 mod main_content;
 mod sidebar;
 

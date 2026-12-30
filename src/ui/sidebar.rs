@@ -3,8 +3,8 @@ use std::path::Path;
 use cpui::{Color, IconName, Rect, Style, Theme, Ui};
 
 use crate::app::{
-    commit_button_state, commit_status_text, flatten_rows, try_submit_commit, GitGApp,
-    ListSection, Row, RowKey, RowKind, Toast, ViewState,
+    commit_button_state, commit_status_text, flatten_rows, select_change_object,
+    try_submit_commit, GitGApp, ListSection, Row, RowKey, RowKind, Toast, ViewState,
 };
 use crate::git::types::{EntryKind, Snapshot};
 use crate::git::worker::RepoHandle;
@@ -323,11 +323,13 @@ fn render_row(
     if response.clicked() {
         view.selected = Some(key.clone());
         view.focus = Some(key.clone());
+        view.current_object = Some(select_change_object(row.section, &row.path));
     }
 
     if let Some(action) = action {
         view.selected = Some(key.clone());
         view.focus = Some(key.clone());
+        view.current_object = Some(select_change_object(row.section, &row.path));
         match action {
             RowAction::Stage(path) => {
                 handle.stage(path);
