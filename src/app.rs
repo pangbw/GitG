@@ -952,6 +952,10 @@ pub struct GitGApp {
     pub zoom_applied: bool,
     /// 缩放来源（flag / env / default），仅用于启动日志。
     pub zoom_source: Option<&'static str>,
+    /// 显式请求的窗口初始逻辑尺寸（--size / GITG_SIZE）；None 表示使用 main.rs 的默认尺寸。
+    pub requested_size: Option<(f32, f32)>,
+    /// 是否已经调用过 set_window_size（保证只调一次）。
+    pub size_applied: bool,
 }
 
 impl GitGApp {
@@ -968,6 +972,8 @@ impl GitGApp {
         let (zoom, source) = parse_zoom_setting(&args, env_zoom.as_deref());
         app.requested_zoom = Some(zoom);
         app.zoom_source = Some(source);
+        let env_size = std::env::var("GITG_SIZE").ok();
+        app.requested_size = parse_size(&args, env_size.as_deref());
         if let Some(argument) = first_positional_arg(&args) {
             let path = PathBuf::from(argument);
             if let Err(err) = app.open_repo(&path) {
@@ -1717,16 +1723,43 @@ pub fn parse_zoom_setting(args: &[String], env_value: Option<&str>) -> (f32, &'s
     (1.0, "default")
 }
 
-/// 去掉 `--zoom <f>` / `--zoom=<f>` 之后剩下的第一个非选项参数（仓库路径）。
+/// 解析窗口初始逻辑尺寸：命令行 `--size WxH` 优先，其次环境变量 `GITG_SIZE`；非法值忽略。
+/// 结果夹在最小设计尺寸 900×600 之上，避免把窗口缩到布局放不下。
+pub fn parse_size(args: &[String], env_value: Option<&str>) -> Option<(f32, f32)> {
+    let mut raw: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--size" && i + 1 < args.len() {
+            raw = Some(args[i + 1].clone());
+            break;
+        }
+        if let Some(rest) = args[i].strip_prefix("--size=") {
+            raw = Some(rest.to_string());
+            break;
+        }
+        i += 1;
+    }
+    let raw = raw.or_else(|| env_value.map(|s| s.trim().to_string()))?;
+    let (w, h) = raw.split_once(['x', 'X'])?;
+    let w = w.trim().parse::<f32>().ok()?;
+    let h = h.trim().parse::<f32>().ok()?;
+    if w.is_finite() && h.is_finite() && w >= 100.0 && h >= 100.0 {
+        Some((w.max(900.0), h.max(600.0)))
+    } else {
+        None
+    }
+}
+
+/// 去掉 `--zoom <f>` / `--size WxH` 及其取值之后剩下的第一个非选项参数（仓库路径）。
 pub fn first_positional_arg(args: &[String]) -> Option<&str> {
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
-        if a == "--zoom" {
+        if a == "--zoom" || a == "--size" {
             i += 2;
             continue;
         }
-        if a.starts_with("--zoom=") {
+        if a.starts_with("--zoom=") || a.starts_with("--size=") {
             i += 1;
             continue;
         }
@@ -1736,16 +1769,22 @@ pub fn first_positional_arg(args: &[String]) -> Option<&str> {
 }
 
 impl GitGApp {
-    /// 应用显式请求的界面缩放（--zoom / GITG_ZOOM），只调用一次 set_zoom，保证幂等。
+    /// 应用显式请求的界面缩放（--zoom / GITG_ZOOM）与窗口初始尺寸（--size / GITG_SIZE），各只调用一次，保证幂等。
     fn apply_requested_zoom(&mut self, ui: &mut Ui<'_>) {
-        if self.zoom_applied {
-            return;
+        if !self.zoom_applied {
+            self.zoom_applied = true;
+            if let Some(z) = self.requested_zoom
+                && (z - 1.0).abs() > 0.001
+            {
+                ui.set_zoom(z);
+            }
         }
-        self.zoom_applied = true;
-        if let Some(z) = self.requested_zoom
-            && (z - 1.0).abs() > 0.001
-        {
-            ui.set_zoom(z);
+        if !self.size_applied {
+            self.size_applied = true;
+            if let Some((w, h)) = self.requested_size {
+                ui.set_window_size(w, h);
+                eprintln!("[gitg] requested_size={w:.0}x{h:.0} -> set_window_size applied");
+            }
         }
     }
 
@@ -2359,6 +2398,26 @@ mod tests {
         assert_eq!(validate_zoom("NaN"), None);
         assert_eq!(validate_zoom("inf"), None);
         assert_eq!(validate_zoom("abc"), None);
+    }
+
+    #[test]
+    fn parse_size_handles_flags_env_and_bounds() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(parse_size(&a(&["--size", "1138x779", "/repo"]), None), Some((1138.0, 779.0)));
+        assert_eq!(parse_size(&a(&["--size=1200X800"]), None), Some((1200.0, 800.0)));
+        assert_eq!(parse_size(&a(&["/repo"]), Some("1138x779")), Some((1138.0, 779.0)));
+        assert_eq!(parse_size(&a(&["/repo"]), None), None);
+        assert_eq!(parse_size(&a(&["--size", "bad"]), None), None);
+        assert_eq!(parse_size(&[], Some("500x400")), Some((900.0, 600.0)));
+    }
+
+    #[test]
+    fn first_positional_arg_skips_zoom_and_size_values() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(first_positional_arg(&a(&["--zoom", "0.5", "/repo"])), Some("/repo"));
+        assert_eq!(first_positional_arg(&a(&["--size", "1138x779", "/repo"])), Some("/repo"));
+        assert_eq!(first_positional_arg(&a(&["/repo"])), Some("/repo"));
+        assert_eq!(first_positional_arg(&a(&["--zoom=0.5"])), None);
     }
 
     #[test]
