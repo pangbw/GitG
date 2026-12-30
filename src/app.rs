@@ -4,8 +4,9 @@ use std::time::{Duration, Instant};
 use cpui::{App, Appearance, Key, Shortcut, Theme, Ui};
 
 use crate::git::types::{
-    CommitDetail, DiffArea, EntryKind, FileDiff, GraphRow, HeadState, Job, JobState, PullStrategy,
-    PushOptions, PushOutcome, RefKind, RepoMeta, RepoOpState, Snapshot, SyncOp, SyncProgress,
+    CommitDetail, DiffArea, EntryKind, FileDiff, FileStat, GraphRow, HeadState, Job, JobState,
+    PullStrategy, PushOptions, PushOutcome, RefKind, RepoMeta, RepoOpState, Snapshot, SyncOp,
+    SyncProgress,
 };
 use crate::git::worker::{EventRx, OpKind, OpOutcome, RepoEvent, RepoHandle};
 
@@ -229,6 +230,10 @@ pub struct RepoSession {
     pub handle: RepoHandle,
     pub events: EventRx,
     pub snapshot: Option<Snapshot>,
+    /// 当前快照对应的逐文件增删统计。
+    pub file_stats: Vec<FileStat>,
+    /// 上次发起 stats 请求时所对应的 snapshot generation，用于去重。
+    pub last_stats_snapshot_gen: Option<u64>,
     pub graph: Vec<GraphRow>,
     pub graph_loading: bool,
     pub detail: Option<CommitDetail>,
@@ -264,6 +269,15 @@ impl RepoSession {
 
     pub fn request_meta(&mut self) {
         self.pending_meta = Some(self.handle.meta());
+    }
+
+    /// 收到新快照后请求文件统计；相同 snapshot generation 不重复请求。
+    pub fn request_stats_for_snapshot(&mut self, snapshot_gen: u64) {
+        if self.last_stats_snapshot_gen == Some(snapshot_gen) {
+            return;
+        }
+        self.last_stats_snapshot_gen = Some(snapshot_gen);
+        self.handle.stats();
     }
 
     /// 显式手动刷新：snapshot、metadata 以及图的第一页。
@@ -930,8 +944,8 @@ pub struct GitGApp {
     pub last_focused: Option<bool>,
     /// 上次推送给 CPUI 的主题，以便仅在变化时应用。
     pub applied_theme: Option<ThemeMode>,
-    /// 是否已经做过一次「逻辑视口过小时自动补偿缩放」的检查。
-    pub view_scale_checked: bool,
+    /// 最近一次评估缩放补偿时看到的显示缩放（scale_factor / zoom）。
+    pub last_display_scale: Option<f32>,
 }
 
 impl GitGApp {
@@ -981,6 +995,8 @@ impl GitGApp {
             handle,
             events,
             snapshot: None,
+            file_stats: Vec::new(),
+            last_stats_snapshot_gen: None,
             graph: Vec::new(),
             graph_loading: true,
             detail: None,
@@ -1120,6 +1136,8 @@ impl GitGApp {
         if session.worker_dead {
             return;
         }
+        session.file_stats.clear();
+        session.last_stats_snapshot_gen = None;
         session.request_snapshot();
         session.request_meta();
         if session.graph.is_empty() {
@@ -1196,7 +1214,7 @@ impl GitGApp {
                     break;
                 };
                 match event {
-                    RepoEvent::Snapshot { snapshot, .. } => {
+                    RepoEvent::Snapshot { r#gen, snapshot } => {
                         let old_head = session.snapshot.as_ref().map(|old| old.head.clone());
                         let head_changed = old_head
                             .as_ref()
@@ -1208,6 +1226,7 @@ impl GitGApp {
                             .map(|conflict| conflict.path.clone())
                             .collect();
                         session.snapshot = Some(snapshot);
+                        session.request_stats_for_snapshot(r#gen);
                         session.index_indicator.mark_done(Instant::now());
                         if conflict_paths.is_empty() {
                             session.conflict_autoselect_done = false;
@@ -1363,6 +1382,10 @@ impl GitGApp {
                             }
                         }
                     }
+                    RepoEvent::Stats { result, .. } => match result {
+                        Ok(stats) => session.file_stats = stats,
+                        Err(_) => session.file_stats.clear(),
+                    },
                     RepoEvent::Job(job) => {
                         let now = Instant::now();
                         if job.state == JobState::Finished {
@@ -1380,6 +1403,10 @@ impl GitGApp {
                         view.toast = Some(Toast::error(err.user_message));
                     }
                     RepoEvent::OpFinished { op, result, .. } => {
+                        // 写操作后续的自动快照复用当前 generation，允许重新请求 stats。
+                        if result.is_ok() {
+                            session.last_stats_snapshot_gen = None;
+                        }
                         session.syncing = false;
                         session.syncing_op = None;
                         session.sync_progress = None;
@@ -1635,19 +1662,53 @@ impl GitGApp {
 const MIN_VIEW_W: f32 = 900.0;
 const MIN_VIEW_H: f32 = 600.0;
 
+/// 根据显示缩放与逻辑视口判断是否需要补偿缩放；`display_scale` 不含 zoom。
+pub fn desired_zoom(
+    window_w: f32,
+    window_h: f32,
+    display_scale: f32,
+    zoom: f32,
+) -> Option<f32> {
+    if display_scale <= 1.0 {
+        return None;
+    }
+    if window_w >= MIN_VIEW_W && window_h >= MIN_VIEW_H {
+        return None;
+    }
+    let target = (1.0 / display_scale).max(0.5);
+    if (zoom - target).abs() < 0.001 {
+        return None;
+    }
+    Some(target)
+}
+
 impl GitGApp {
     /// 逻辑视口小于最小设计尺寸时（小屏 + 高 DPI 上报，例如 WSLg 把 1440×864 的屏报成 2×），
     /// 把界面缩放补偿回物理像素尺寸，避免布局只露出左上角、抽屉和提交框被挤出窗口。
+    /// Wayland 下 wl_output 的 scale 可能在首帧之后才到达，因此每次显示缩放变化都重新评估。
     fn compensate_small_viewport(&mut self, ui: &mut Ui<'_>) {
-        if self.view_scale_checked {
-            return;
-        }
-        self.view_scale_checked = true;
         let (w, h) = ui.window_size();
         let zoom = ui.zoom().max(0.01);
         let display_scale = ui.scale_factor() / zoom;
-        if display_scale > 1.0 && (w < MIN_VIEW_W || h < MIN_VIEW_H) {
-            ui.set_zoom((1.0 / display_scale).max(0.5));
+        if self
+            .last_display_scale
+            .is_some_and(|last| (last - display_scale).abs() <= 1e-4)
+        {
+            return;
+        }
+        self.last_display_scale = Some(display_scale);
+        match desired_zoom(w, h, display_scale, zoom) {
+            Some(applied_zoom) => {
+                eprintln!(
+                    "[gitg] window={w:.0}x{h:.0} display_scale={display_scale:.2} zoom={zoom:.2} -> applied_zoom={applied_zoom:.2}"
+                );
+                ui.set_zoom(applied_zoom);
+            }
+            None => {
+                eprintln!(
+                    "[gitg] window={w:.0}x{h:.0} display_scale={display_scale:.2} zoom={zoom:.2}"
+                );
+            }
         }
     }
 }
@@ -2214,6 +2275,50 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         panic!("snapshot did not arrive in time");
+    }
+
+    #[test]
+    fn desired_zoom_covers_scale_and_boundary_cases() {
+        // scale=1 不补偿。
+        assert_eq!(desired_zoom(550.0, 360.0, 1.0, 1.0), None);
+        // scale=2 且逻辑视口 550×360 -> 补偿到 0.5。
+        assert_eq!(desired_zoom(550.0, 360.0, 2.0, 1.0), Some(0.5));
+        // scale=2 但逻辑视口已达阈值 -> 不补偿。
+        assert_eq!(desired_zoom(1100.0, 720.0, 2.0, 1.0), None);
+        // 补偿后 zoom=0.5、display_scale 仍=2、逻辑视口 1100×720 -> 不重复触发。
+        assert_eq!(desired_zoom(1100.0, 720.0, 2.0, 0.5), None);
+    }
+
+    #[test]
+    fn offscreen_sidebar_requests_and_uses_file_stats() {
+        let dir = crate::git::test_support::repo_with_changes();
+        let mut app = GitGApp::default();
+        app.open_repo(dir.path()).unwrap();
+        let mut target = test_target();
+        let mut ctx = Context::new(Theme::dark());
+
+        wait_for(&mut ctx, &mut target, &mut app, |app| {
+            app.current().is_some_and(|session| {
+                session.snapshot.is_some() && !session.file_stats.is_empty()
+            })
+        });
+
+        let stats = app.current().unwrap().file_stats.clone();
+        let find = |path: &str, area: DiffArea| -> Option<(u32, u32)> {
+            stats
+                .iter()
+                .find(|stat| stat.path == PathBuf::from(path) && stat.area == area)
+                .map(|stat| (stat.additions, stat.deletions))
+        };
+        assert_eq!(find("tracked.txt", DiffArea::Unstaged), Some((1, 0)));
+        assert_eq!(find("untracked.txt", DiffArea::Unstaged), Some((1, 0)));
+        assert_eq!(find("new.txt", DiffArea::Staged), Some((0, 0)));
+
+        // 再渲染一帧，确认带统计的侧边栏行渲染不 panic。
+        ctx.frame(&mut target, &mut app);
+        for session in &app.repos {
+            session.handle.shutdown();
+        }
     }
 
     #[test]

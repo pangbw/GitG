@@ -19,8 +19,9 @@ use git2::{
 use super::engine::{GitEngine, GitError, GitErrorKind};
 use super::types::{
     BranchInfo, Capabilities, Change, CommitDetail, CommitFile, ConflictEntry, DiffArea, DiffLine,
-    DiffLineKind, EdgeKind, EntryKind, FileDiff, FileStatus, GraphEdge, GraphPage, GraphRow,
-    HeadState, Hunk, PullStrategy, PushOptions, PushOutcome, RefBadge, RefKind, RepoOpState,
+    DiffLineKind, EdgeKind, EntryKind, FileDiff, FileStat, FileStatus, GraphEdge, GraphPage,
+    GraphRow, HeadState, Hunk, PullStrategy, PushOptions, PushOutcome, RefBadge, RefKind,
+    RepoOpState,
     Snapshot, SyncOp, SyncProgress, WorktreeInfo,
 };
 
@@ -99,6 +100,29 @@ impl Git2Engine {
             }
             Err(err) => Err(git_error(err)),
         }
+    }
+
+    /// 收集索引中处于冲突状态的路径，用于从统计中排除。
+    fn index_conflict_paths(&self) -> Result<Vec<PathBuf>, GitError> {
+        let index = self.repo.index().map_err(git_error)?;
+        let mut paths: Vec<PathBuf> = Vec::new();
+        let conflicts = index.conflicts().map_err(git_error)?;
+        for conflict in conflicts {
+            let conflict = conflict.map_err(git_error)?;
+            let path = [
+                conflict.our.as_ref(),
+                conflict.ancestor.as_ref(),
+                conflict.their.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .next()
+            .map(|entry| PathBuf::from(String::from_utf8_lossy(&entry.path).into_owned()));
+            if let Some(path) = path && !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+        Ok(paths)
     }
 
     fn current_branch_name(&self) -> Option<String> {
@@ -1135,30 +1159,7 @@ impl GitEngine for Git2Engine {
     fn snapshot(&mut self) -> Result<Snapshot, GitError> {
         let head = self.head_state()?;
 
-        let conflict_paths = {
-            let index = self.repo.index().map_err(git_error)?;
-            let mut paths: Vec<PathBuf> = Vec::new();
-            let conflicts = index.conflicts().map_err(git_error)?;
-            for conflict in conflicts {
-                let conflict = conflict.map_err(git_error)?;
-                let path = [
-                    conflict.our.as_ref(),
-                    conflict.ancestor.as_ref(),
-                    conflict.their.as_ref(),
-                ]
-                .into_iter()
-                .flatten()
-                .next()
-                .map(|entry| {
-                    PathBuf::from(String::from_utf8_lossy(&entry.path).into_owned())
-                });
-                if let Some(path) = path
-                    && !paths.contains(&path) {
-                        paths.push(path);
-                    }
-            }
-            paths
-        };
+        let conflict_paths = self.index_conflict_paths()?;
 
         let mut opts = StatusOptions::new();
         opts.include_untracked(true)
@@ -1236,6 +1237,51 @@ impl GitEngine for Git2Engine {
             DiffArea::Unstaged => self.diff_unstaged(&rel),
             DiffArea::Conflict => self.diff_conflict(&rel),
         }
+    }
+
+    fn stats(&mut self) -> Result<Vec<FileStat>, GitError> {
+        let conflict_paths = self.index_conflict_paths()?;
+        let mut result = Vec::new();
+
+        // 已暂存侧：HEAD 树（Unborn 时为空树）与 index 的差异。
+        let head_tree = self.head_tree()?;
+        let index = self.repo.index().map_err(git_error)?;
+        let mut staged_opts = DiffOptions::new();
+        staged_opts.include_typechange(true).update_index(false);
+        let mut staged = self
+            .repo
+            .diff_tree_to_index(head_tree.as_ref(), Some(&index), Some(&mut staged_opts))
+            .map_err(git_error)?;
+        find_renames(&mut staged, false)?;
+        collect_diff_stats(
+            &staged,
+            DiffArea::Staged,
+            &conflict_paths,
+            &self.workdir,
+            &mut result,
+        )?;
+
+        // 未暂存侧：index 与工作区的差异（含未跟踪文件）。
+        let mut unstaged_opts = DiffOptions::new();
+        unstaged_opts
+            .include_typechange(true)
+            .include_untracked(true)
+            .recurse_untracked_dirs(true)
+            .update_index(false);
+        let mut unstaged = self
+            .repo
+            .diff_index_to_workdir(Some(&index), Some(&mut unstaged_opts))
+            .map_err(git_error)?;
+        find_renames(&mut unstaged, true)?;
+        collect_diff_stats(
+            &unstaged,
+            DiffArea::Unstaged,
+            &conflict_paths,
+            &self.workdir,
+            &mut result,
+        )?;
+
+        Ok(result)
     }
 
     fn stage(&mut self, path: &Path) -> Result<(), GitError> {
@@ -2552,6 +2598,113 @@ fn delta_display_path(delta: &git2::DiffDelta<'_>) -> Option<PathBuf> {
         .path()
         .or_else(|| delta.old_file().path())
         .map(Path::to_path_buf)
+}
+
+/// 统计时统一使用的新路径：重命名取新路径，删除取旧路径。
+fn delta_stat_path(delta: &git2::DiffDelta<'_>) -> Option<PathBuf> {
+    if delta.status() == Delta::Deleted {
+        delta
+            .old_file()
+            .path()
+            .or_else(|| delta.new_file().path())
+            .map(Path::to_path_buf)
+    } else {
+        delta_display_path(delta)
+    }
+}
+
+/// 未跟踪文件按行数计 additions（全量计数，不设上限）；二进制文件计 0/0。
+fn untracked_file_counts(path: &Path) -> (u32, u32) {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(_) => return (0, 0),
+    };
+    if has_nul_in_prefix(&bytes) {
+        return (0, 0);
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let lines = u32::try_from(text.lines().count()).unwrap_or(u32::MAX);
+    (lines, 0)
+}
+
+/// 累积单个 diff 的逐文件增删行数，冲突条目与二进制文件按 0/0 处理或不返回。
+fn collect_diff_stats(
+    diff: &Diff<'_>,
+    area: DiffArea,
+    conflict_paths: &[PathBuf],
+    workdir: &Path,
+    out: &mut Vec<FileStat>,
+) -> Result<(), GitError> {
+    let mut counts: HashMap<PathBuf, (u32, u32)> = HashMap::new();
+    let mut untracked: HashMap<PathBuf, (u32, u32)> = HashMap::new();
+
+    // 先为每个 delta 建条目，确保重命名无内容改动或二进制文件也以 0/0 出现。
+    for delta in diff.deltas() {
+        if delta.status() == Delta::Conflicted {
+            continue;
+        }
+        let Some(path) = delta_stat_path(&delta) else {
+            continue;
+        };
+        if conflict_paths.contains(&path) {
+            continue;
+        }
+        if delta.status() == Delta::Untracked {
+            untracked.insert(path.clone(), untracked_file_counts(&workdir.join(&path)));
+        }
+        counts.entry(path).or_insert((0, 0));
+    }
+
+    diff.print(DiffFormat::Patch, |delta, _hunk, line| {
+        if delta.status() == Delta::Conflicted || delta.flags().contains(DiffFlags::BINARY) {
+            return true;
+        }
+        let Some(path) = delta_stat_path(&delta) else {
+            return true;
+        };
+        if conflict_paths.contains(&path) || delta.status() == Delta::Untracked {
+            return true;
+        }
+        match line.origin_value() {
+            DiffLineType::Addition => {
+                let entry = counts.entry(path).or_insert((0, 0));
+                entry.0 = entry.0.saturating_add(1);
+            }
+            DiffLineType::Deletion => {
+                let entry = counts.entry(path).or_insert((0, 0));
+                entry.1 = entry.1.saturating_add(1);
+            }
+            _ => {}
+        }
+        true
+    })
+    .map_err(git_error)?;
+
+    for delta in diff.deltas() {
+        if delta.status() == Delta::Conflicted {
+            continue;
+        }
+        let Some(path) = delta_stat_path(&delta) else {
+            continue;
+        };
+        if conflict_paths.contains(&path) {
+            continue;
+        }
+        let (additions, deletions) = if delta.status() == Delta::Untracked {
+            untracked.get(&path).copied().unwrap_or((0, 0))
+        } else if delta.flags().contains(DiffFlags::BINARY) {
+            (0, 0)
+        } else {
+            counts.get(&path).copied().unwrap_or((0, 0))
+        };
+        out.push(FileStat {
+            path,
+            area,
+            additions,
+            deletions,
+        });
+    }
+    Ok(())
 }
 
 fn collect_file_diff(
@@ -4420,6 +4573,70 @@ mod tests {
     }
 
     #[test]
+    fn stats_counts_staged_unstaged_untracked_binary_and_rename() {
+        let (dir, repo) = init_repo();
+        write_file(dir.path(), "mod.txt", "one\ntwo\nthree\n");
+        write_file(dir.path(), "del.txt", "gone\n");
+        write_file(dir.path(), "rename_old.txt", "alpha\nbeta\n");
+        write_file(dir.path(), "tracked.txt", "base\n");
+        fs::write(dir.path().join("binary.dat"), b"\x00base").unwrap();
+        commit_all(&repo, "base");
+
+        // 已暂存修改：+2 -1。
+        write_file(dir.path(), "mod.txt", "one\nTWO\nthree\nfour\n");
+        // 已暂存新增：+3 -0。
+        write_file(dir.path(), "new_staged.txt", "n1\nn2\nn3\n");
+        // 已暂存删除：+0 -1。
+        fs::remove_file(dir.path().join("del.txt")).unwrap();
+        // 已暂存重命名：内容不变 +0 -0。
+        fs::rename(
+            dir.path().join("rename_old.txt"),
+            dir.path().join("rename_new.txt"),
+        )
+        .unwrap();
+        // 已暂存二进制修改：+0 -0。
+        fs::write(dir.path().join("binary.dat"), b"\x00changed").unwrap();
+        {
+            let mut index = repo.index().unwrap();
+            index.add_path(Path::new("mod.txt")).unwrap();
+            index.add_path(Path::new("new_staged.txt")).unwrap();
+            index.remove_path(Path::new("del.txt")).unwrap();
+            index.remove_path(Path::new("rename_old.txt")).unwrap();
+            index.add_path(Path::new("rename_new.txt")).unwrap();
+            index.add_path(Path::new("binary.dat")).unwrap();
+            index.write().unwrap();
+        }
+
+        // 未暂存修改：+1 -0。
+        write_file(dir.path(), "tracked.txt", "base\nmore\n");
+        // 未跟踪文本：+2 -0。
+        write_file(dir.path(), "untracked.txt", "u1\nu2\n");
+        // 未跟踪二进制：+0 -0。
+        fs::write(dir.path().join("untracked_bin.bin"), b"\x00\x01\x02").unwrap();
+
+        let mut engine = Git2Engine::open(dir.path()).unwrap();
+        let stats = engine.stats().unwrap();
+        let find = |path: &str, area: DiffArea| -> Option<(u32, u32)> {
+            stats
+                .iter()
+                .find(|stat| stat.path == PathBuf::from(path) && stat.area == area)
+                .map(|stat| (stat.additions, stat.deletions))
+        };
+
+        assert_eq!(find("mod.txt", DiffArea::Staged), Some((2, 1)));
+        assert_eq!(find("new_staged.txt", DiffArea::Staged), Some((3, 0)));
+        assert_eq!(find("del.txt", DiffArea::Staged), Some((0, 1)));
+        assert_eq!(find("rename_new.txt", DiffArea::Staged), Some((0, 0)));
+        assert_eq!(find("rename_old.txt", DiffArea::Staged), None);
+        assert_eq!(find("binary.dat", DiffArea::Staged), Some((0, 0)));
+        assert_eq!(find("tracked.txt", DiffArea::Unstaged), Some((1, 0)));
+        assert_eq!(find("untracked.txt", DiffArea::Unstaged), Some((2, 0)));
+        assert_eq!(find("untracked_bin.bin", DiffArea::Unstaged), Some((0, 0)));
+        // 已暂存的改动不应出现在未暂存侧。
+        assert_eq!(find("mod.txt", DiffArea::Unstaged), None);
+    }
+
+    #[test]
     fn snapshot_conflicts_and_entries_are_from_same_index_read() {
         let (dir, repo) = init_repo();
         write_file(dir.path(), "conflict.txt", "base\n");
@@ -4472,6 +4689,12 @@ mod tests {
         assert_eq!(status.head, snapshot.head);
         assert_eq!(status.op_state, snapshot.op_state);
         assert_eq!(status.conflicts, snapshot.conflicts);
+
+        // 冲突条目不出现在 stats 中。
+        let stats = engine.stats().unwrap();
+        assert!(stats
+            .iter()
+            .all(|stat| stat.path != PathBuf::from("conflict.txt")));
     }
 
     #[test]

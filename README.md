@@ -14,6 +14,7 @@ GitG 是一个用 Rust 和 [CPUI](https://cpui.io) 框架编写的轻量级 Git 
 
 ### 改动左栏
 - **三段式列表**：冲突 / 已暂存 / 未暂存，空段自动隐藏。
+- **行内增删统计**：行右侧显示 `+N −M` 与状态字母（为 0 的项弱化显示）；悬停时原位切换为暂存/取消暂存按钮。
 - **行内悬停操作**：暂存、取消暂存；冲突行可「打开」外部编辑器。
 - **段头批量操作**：非空的「全部暂存」（未暂存段）与「全部取消」（已暂存段）；冲突段不提供批量操作。按钮常驻淡色显示。
 - **键盘操作**：`J/K` 移动选中行（跨段循环），`↑/↓` 移动焦点环（不循环），`Space` 对焦点行执行暂存/取消暂存，`Esc` 取消选中或退出编辑。
@@ -62,7 +63,7 @@ GitG 是一个用 Rust 和 [CPUI](https://cpui.io) 框架编写的轻量级 Git 
 - **GitEngine trait**（`src/git/engine.rs`）：引擎契约，所有方法 `&mut self`，错误统一为 `GitError`（不向 UI 泄漏 `git2` 错误）。`Git2Engine` 是唯一实现，UI 不直接依赖 `git2`。
 - **Worker 线程 + mpsc + generation**（`src/git/worker.rs`）：每个打开的仓库独占一个 worker 线程，UI 通过 `RepoHandle` 发送命令，worker 通过 `EventRx` 回传 `RepoEvent`。读查询带 generation 计数器，新请求会使旧请求结果失效；写操作串行执行并在成功后自动刷新快照与元数据。
 - **Snapshot 原子下发**：`Snapshot` 在同一次索引读取中同时生成 HEAD、文件状态、冲突列表与操作状态，经 `RepoEvent::Snapshot` 整体替换 UI 侧状态，避免半更新。
-- **RepoEvent 事件表**：`Snapshot`、`Diff`、`CommitDiff`、`Graph`、`Meta`、`CommitDetail`、`OpFinished`、`Job`、`SyncProgress`、`Error`。UI 在 `GitGApp::process_events` 中消费并按当前选中对象过滤/修复选中状态。
+- **RepoEvent 事件表**：`Snapshot`、`Diff`、`Stats`、`CommitDiff`、`Graph`、`Meta`、`CommitDetail`、`OpFinished`、`Job`、`SyncProgress`、`Error`。UI 在 `GitGApp::process_events` 中消费并按当前选中对象过滤/修复选中状态。
 - **状态与纯函数**（`src/app.rs`）：`GitGApp { repos, active, view }`、`RepoSession`、`ViewState`。提交按钮状态、同步条状态选择、行列表扁平化/导航、词级 diff、概览条分段、主题切换等都抽成纯函数并配有单元测试；offscreen 测试直接驱动真实仓库与 worker。
 - **UI 层**（`src/ui/`）：`bar_b`（仓库/工作树/同步控件）、`sidebar`（改动三段+提交区）、`main_content`（提交图/徽章/空状态）、`drawer`（提交详情/文件列表/diff 容器）、`diff_view`（统一/并排 diff、词级高亮、概览条）、`sync_bar`（同步条各态）、`modal`（弹框）。
 
@@ -91,9 +92,9 @@ mise exec -- cargo clippy --all-targets
 
 ## 测试说明
 
-当前测试套件包含 132 个测试，覆盖：
+当前测试套件包含 137 个测试，覆盖：
 
-- **Git 引擎与 worker**：打开仓库、快照、diff（统一/重命名/二进制/截断）、暂存/取消暂存（含全部暂存/全部取消）、提交、提交图与分页、分支/工作树/操作状态、抓取/拉取三策略/推送（含首次推送设置上游、force-with-lease、非快进被拒、认证失败）、合并/变基/继续/中止、generation 失效与 worker 生命周期。
+- **Git 引擎与 worker**：打开仓库、快照、diff（统一/重命名/二进制/截断）、暂存/取消暂存（含全部暂存/全部取消）、提交、提交图与分页、分支/工作树/操作状态、抓取/拉取三策略/推送（含首次推送设置上游、force-with-lease、非快进被拒、认证失败）、合并/变基/继续/中止、generation 失效与 worker 生命周期、逐文件增删统计与 stats generation 过滤。
 - **UI 纯函数**：行扁平化与选中修复、J/K/↑↓/Space 导航、提交按钮状态机、同步条状态优先级与文案、推送入口判定、徽章菜单模型、词级 diff（空串、纯增删、改词、多处修改、Unicode）、概览条分段与阈值、批量操作按钮条件、主题切换状态。
 - **Offscreen 渲染走查**：使用真实临时仓库 worker + `cpui::Offscreen` 验证有改动/干净/冲突/空状态、同步中/被拒/首次推送/合并冲突/认证失败 toast、抽屉统一/并排 diff、徽章菜单、拖入打开、最近列表、F5 刷新、运行时主题切换等路径均能渲染且不 panic。
 
@@ -105,6 +106,11 @@ mise exec -- cargo clippy --all-targets
 - **单窗口**：不做多窗口/标签页分离，所有仓库在一个窗口的 Bar B 中打开。
 - **其他占位**：分支创建/删除、添加工作树、提交图筛选等入口为后续版本占位提示；主题选择不持久化；不做凭据输入 UI，认证依赖系统 credential helper / ssh-agent。
 - **拖入只支持目录**：拖入文件仅提示错误，不解析为仓库。
+
+## 已知遗留 / 待办
+
+- 视口缩放补偿：WSLg 等把屏幕按整数 2× 上报的环境下，首帧后检测到 display_scale>1 且逻辑视口 < 900×600 会自动 set_zoom(1/display_scale) 兜底，启动日志里会打印 [gitg] window=… display_scale=… zoom=…；真实 Windows 125% 缩放（逻辑 2048×1152）不会触发，applied zoom 应为 1。
+- 符号字形（▷ / ◐ 等）目前是碰字体里存在的码位，后续应改为 cpui 图标组件；
 
 ## 目录结构
 

@@ -7,7 +7,7 @@ use std::fmt;
 use std::path::Path;
 
 use super::types::{
-    BranchInfo, Capabilities, CommitDetail, DiffArea, FileDiff, GraphPage, PullStrategy,
+    BranchInfo, Capabilities, CommitDetail, DiffArea, FileDiff, FileStat, GraphPage, PullStrategy,
     PushOptions, PushOutcome, RepoOpState, Snapshot, SyncProgress, WorktreeInfo,
 };
 
@@ -45,6 +45,8 @@ pub trait GitEngine: Sized {
     /// 取自同一原子时刻的 HEAD 与文件状态。
     fn snapshot(&mut self) -> Result<Snapshot, GitError>;
     fn diff(&mut self, path: &Path, area: DiffArea) -> Result<FileDiff, GitError>;
+    /// 返回所有改动文件（已暂存与未暂存分区域）的增删行数统计。
+    fn stats(&mut self) -> Result<Vec<FileStat>, GitError>;
     fn stage(&mut self, path: &Path) -> Result<(), GitError>;
     fn unstage(&mut self, path: &Path) -> Result<(), GitError>;
     fn stage_all(&mut self) -> Result<(), GitError>;

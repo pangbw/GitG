@@ -7,7 +7,7 @@ use crate::app::{
     select_change_object, try_submit_commit, BulkAction, GitGApp, ListSection, Row, RowKey,
     RowKind, Toast, ViewState,
 };
-use crate::git::types::{EntryKind, Snapshot};
+use crate::git::types::{DiffArea, EntryKind, FileStat, Snapshot};
 use crate::git::worker::RepoHandle;
 
 enum RowAction {
@@ -42,6 +42,7 @@ pub fn render(ui: &mut Ui<'_>, app: &mut GitGApp) {
     };
 
     let snapshot = session.snapshot.clone();
+    let file_stats = session.file_stats.clone();
     let rows = snapshot
         .as_ref()
         .map(flatten_rows)
@@ -134,7 +135,15 @@ pub fn render(ui: &mut Ui<'_>, app: &mut GitGApp) {
                                 }
                         });
                     for row in section_rows {
-                        render_row(ui, view, row, &handle, &repo_root, &mut hovered_key);
+                        render_row(
+                            ui,
+                            view,
+                            row,
+                            &handle,
+                            &repo_root,
+                            &file_stats,
+                            &mut hovered_key,
+                        );
                     }
                 }
             });
@@ -210,6 +219,7 @@ fn render_row(
     row: &Row,
     handle: &RepoHandle,
     repo_root: &Path,
+    file_stats: &[FileStat],
     hovered_key: &mut Option<RowKey>,
 ) {
     let theme = ui.theme();
@@ -311,7 +321,7 @@ fn render_row(
                     }
                 }
 
-                ui.row().w(76).justify_end().items_center().children(|ui| {
+                ui.row().w(84).gap(6).justify_end().items_center().children(|ui| {
                     if is_hovered {
                         let label = match row.section {
                             ListSection::Conflict => "打开",
@@ -326,6 +336,25 @@ fn render_row(
                             });
                         }
                     } else {
+                        if let Some(stat) = stat_for_row(file_stats, row) {
+                            // 为 0 的一项也显示，但用弱化色，避免误以为没有统计。
+                            let add_color = if stat.additions > 0 {
+                                theme.success
+                            } else {
+                                theme.muted_foreground
+                            };
+                            let del_color = if stat.deletions > 0 {
+                                theme.danger
+                            } else {
+                                theme.muted_foreground
+                            };
+                            ui.text(format!("+{}", stat.additions))
+                                .text_sm()
+                                .text_color(add_color);
+                            ui.text(format!("−{}", stat.deletions))
+                                .text_sm()
+                                .text_color(del_color);
+                        }
                         ui.text(row.letter())
                             .text_sm()
                             .font_bold()
@@ -364,6 +393,17 @@ fn render_row(
             }
         }
     }
+}
+
+fn stat_for_row<'a>(stats: &'a [FileStat], row: &Row) -> Option<&'a FileStat> {
+    let area = match row.section {
+        ListSection::Staged => DiffArea::Staged,
+        ListSection::Unstaged => DiffArea::Unstaged,
+        ListSection::Conflict => return None,
+    };
+    stats
+        .iter()
+        .find(|stat| stat.area == area && stat.path == row.path)
 }
 
 fn file_icon(row: &Row) -> IconName {

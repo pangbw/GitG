@@ -73,6 +73,15 @@ pub struct FileDiff {
     pub hunks: Vec<Hunk>,
 }
 
+/// 单个文件在某个 diff 区域中的增删行数统计。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileStat {
+    pub path: PathBuf,
+    pub area: DiffArea,
+    pub additions: u32,
+    pub deletions: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HeadState {
     Unborn,

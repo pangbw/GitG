@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use super::engine::{GitEngine, GitError, GitErrorKind};
 use super::types::{
-    CommitDetail, DiffArea, FileDiff, GraphPage, Job, JobState, PullStrategy, PushOptions,
+    CommitDetail, DiffArea, FileDiff, FileStat, GraphPage, Job, JobState, PullStrategy, PushOptions,
     PushOutcome, RepoMeta, Snapshot, SyncProgress,
 };
 
@@ -36,6 +36,10 @@ pub enum RepoEvent {
         path: PathBuf,
         area: DiffArea,
         result: Result<FileDiff, GitError>,
+    },
+    Stats {
+        r#gen: u64,
+        result: Result<Vec<FileStat>, GitError>,
     },
     Graph {
         r#gen: u64,
@@ -100,6 +104,9 @@ enum Cmd {
         generation: u64,
         path: PathBuf,
         area: DiffArea,
+    },
+    Stats {
+        generation: u64,
     },
     Graph {
         generation: u64,
@@ -181,6 +188,7 @@ enum Cmd {
 struct GenCounters {
     snapshot: Arc<AtomicU64>,
     diff: Arc<AtomicU64>,
+    stats: Arc<AtomicU64>,
     graph: Arc<AtomicU64>,
     commit_detail: Arc<AtomicU64>,
     commit_diff: Arc<AtomicU64>,
@@ -192,6 +200,7 @@ impl GenCounters {
         Self {
             snapshot: Arc::new(AtomicU64::new(0)),
             diff: Arc::new(AtomicU64::new(0)),
+            stats: Arc::new(AtomicU64::new(0)),
             graph: Arc::new(AtomicU64::new(0)),
             commit_detail: Arc::new(AtomicU64::new(0)),
             commit_diff: Arc::new(AtomicU64::new(0)),
@@ -254,6 +263,12 @@ impl RepoHandle {
     pub fn diff(&self, path: PathBuf, area: DiffArea) -> u64 {
         let generation = GenCounters::next(&self.gens.diff);
         self.send(Cmd::Diff { generation, path, area });
+        generation
+    }
+
+    pub fn stats(&self) -> u64 {
+        let generation = GenCounters::next(&self.gens.stats);
+        self.send(Cmd::Stats { generation });
         generation
     }
 
@@ -436,6 +451,9 @@ impl EventRx {
             }
             RepoEvent::Diff { r#gen: event_gen, .. } => {
                 *event_gen != GenCounters::latest(&self.gens.diff)
+            }
+            RepoEvent::Stats { r#gen: event_gen, .. } => {
+                *event_gen != GenCounters::latest(&self.gens.stats)
             }
             RepoEvent::Graph { r#gen: event_gen, .. } => {
                 *event_gen != GenCounters::latest(&self.gens.graph)
@@ -762,6 +780,19 @@ fn process_command<E: GitEngine>(
                 r#gen: generation,
                 path,
                 area,
+                result,
+            });
+        }
+        Cmd::Stats { generation } => {
+            if stale(generation, GenCounters::latest(&ctx.gens.stats)) {
+                return;
+            }
+            let result = engine.stats();
+            if stale(generation, GenCounters::latest(&ctx.gens.stats)) {
+                return;
+            }
+            ctx.emit(RepoEvent::Stats {
+                r#gen: generation,
                 result,
             });
         }
@@ -1109,6 +1140,7 @@ mod tests {
     struct FakeEngine {
         snapshot_delay: Duration,
         diff_delay: Duration,
+        stats_delay: Duration,
         write_delay: Duration,
         panic_on_diff: bool,
         fetch_progress: bool,
@@ -1171,6 +1203,11 @@ mod tests {
                 panic!("fake diff panic");
             }
             Ok(fake_diff())
+        }
+
+        fn stats(&mut self) -> Result<Vec<FileStat>, GitError> {
+            self.sleep(self.stats_delay);
+            Ok(Vec::new())
         }
 
         fn stage(&mut self, _path: &Path) -> Result<(), GitError> {
@@ -1378,6 +1415,61 @@ mod tests {
         assert!(matches!(
             first,
             RepoEvent::Diff { r#gen: event_gen, result: Ok(_), .. } if event_gen == diff_gen
+        ));
+        assert!(matches!(
+            second,
+            RepoEvent::Snapshot { r#gen: event_gen, .. } if event_gen == snapshot_gen
+        ));
+        handle.shutdown();
+    }
+
+    #[test]
+    fn stats_query_is_generation_filtered_and_independent() {
+        let engine = FakeEngine {
+            stats_delay: Duration::from_millis(50),
+            ..Default::default()
+        };
+        let (handle, rx) = spawn_repo_worker(engine);
+        let gen1 = handle.stats();
+        let gen2 = handle.stats();
+        assert_eq!(gen1, 1);
+        assert_eq!(gen2, 2);
+
+        let raw = rx
+            .rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected stats event");
+        match raw {
+            RepoEvent::Stats { r#gen, result } => {
+                assert_eq!(r#gen, 2);
+                assert!(result.is_ok());
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(matches!(
+            rx.rx.recv_timeout(Duration::from_millis(200)),
+            Err(RecvTimeoutError::Timeout)
+        ));
+        handle.shutdown();
+    }
+
+    #[test]
+    fn stats_and_snapshot_do_not_cancel_each_other() {
+        let engine = FakeEngine {
+            stats_delay: Duration::from_millis(30),
+            ..Default::default()
+        };
+        let (handle, rx) = spawn_repo_worker(engine);
+        let stats_gen = handle.stats();
+        let snapshot_gen = handle.snapshot();
+        assert_eq!(stats_gen, 1);
+        assert_eq!(snapshot_gen, 1);
+
+        let first = recv_event(&rx);
+        let second = recv_event(&rx);
+        assert!(matches!(
+            first,
+            RepoEvent::Stats { r#gen: event_gen, result: Ok(_) } if event_gen == stats_gen
         ));
         assert!(matches!(
             second,
