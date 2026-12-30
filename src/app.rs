@@ -950,6 +950,8 @@ pub struct GitGApp {
     pub requested_zoom: Option<f32>,
     /// 是否已经调用过 set_zoom（保证只调一次）。
     pub zoom_applied: bool,
+    /// 缩放来源（flag / env / default），仅用于启动日志。
+    pub zoom_source: Option<&'static str>,
 }
 
 impl GitGApp {
@@ -963,7 +965,9 @@ impl GitGApp {
         };
         let args: Vec<String> = std::env::args().skip(1).collect();
         let env_zoom = std::env::var("GITG_ZOOM").ok();
-        app.requested_zoom = parse_zoom(&args, env_zoom.as_deref());
+        let (zoom, source) = parse_zoom_setting(&args, env_zoom.as_deref());
+        app.requested_zoom = Some(zoom);
+        app.zoom_source = Some(source);
         if let Some(argument) = first_positional_arg(&args) {
             let path = PathBuf::from(argument);
             if let Err(err) = app.open_repo(&path) {
@@ -1665,24 +1669,52 @@ impl GitGApp {
     }
 }
 
-/// 解析界面缩放：命令行 `--zoom <f>` 优先，其次环境变量 `GITG_ZOOM`，都没有返回 None（按 1.0）。
-pub fn parse_zoom(args: &[String], env_value: Option<&str>) -> Option<f32> {
-    let mut from_args = None;
+/// 校验单个缩放值：必须是 0.25..=2.0 之间的有限数，否则返回 None。
+pub fn validate_zoom(raw: &str) -> Option<f32> {
+    let v: f32 = raw.trim().parse().ok()?;
+    if v.is_finite() && (0.25..=2.0).contains(&v) {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+/// 解析界面缩放：命令行 --zoom <f> 优先于环境变量 GITG_ZOOM，都没有返回 (1.0, "default")。
+/// 取值必须落在 0.25..=2.0，非法值（越界、NaN、inf、非数字）忽略并 warning，回落到下一来源。
+pub fn parse_zoom_setting(args: &[String], env_value: Option<&str>) -> (f32, &'static str) {
+    let mut flag_raw: Option<&str> = None;
     let mut i = 0;
     while i < args.len() {
-        if args[i] == "--zoom" && i + 1 < args.len() {
-            from_args = args[i + 1].parse::<f32>().ok();
+        if args[i] == "--zoom" {
+            if i + 1 < args.len() {
+                flag_raw = Some(args[i + 1].as_str());
+            } else {
+                eprintln!("[gitg] --zoom 缺少参数，已忽略");
+            }
             break;
         }
         if let Some(rest) = args[i].strip_prefix("--zoom=") {
-            from_args = rest.parse::<f32>().ok();
+            flag_raw = Some(rest);
             break;
         }
         i += 1;
     }
-    let raw = from_args.or_else(|| env_value.and_then(|v| v.trim().parse::<f32>().ok()));
-    raw.filter(|z| z.is_finite())
-        .map(|z| z.clamp(0.5, 3.0))
+    if let Some(raw) = flag_raw {
+        match validate_zoom(raw) {
+            Some(v) => return (v, "flag"),
+            None => eprintln!("[gitg] 忽略非法 --zoom 值：{raw}（应在 0.25..=2.0 之间）"),
+        }
+    }
+    if let Some(raw) = env_value {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            match validate_zoom(trimmed) {
+                Some(v) => return (v, "env"),
+                None => eprintln!("[gitg] 忽略非法 GITG_ZOOM 值：{raw}（应在 0.25..=2.0 之间）"),
+            }
+        }
+    }
+    (1.0, "default")
 }
 
 /// 去掉 `--zoom <f>` / `--zoom=<f>` 之后剩下的第一个非选项参数（仓库路径）。
@@ -1714,7 +1746,6 @@ impl GitGApp {
             && (z - 1.0).abs() > 0.001
         {
             ui.set_zoom(z);
-            eprintln!("[gitg] requested_zoom={z:.2} -> set_zoom applied");
         }
     }
 
@@ -1744,8 +1775,9 @@ impl GitGApp {
         }
         self.last_diag_key = Some(key);
         eprintln!(
-            "[gitg] window={w:.0}x{h:.0} scale_factor={scale_factor:.2} display_scale={display_scale:.2} zoom={zoom:.2} applied_zoom={:.2} monitor={mon_key:?}",
-            self.requested_zoom.unwrap_or(1.0)
+            "[gitg] window={w:.0}x{h:.0} scale_factor={scale_factor:.2} display_scale={display_scale:.2} zoom={zoom:.2} applied_zoom={:.2} source={} monitor={mon_key:?}",
+            self.requested_zoom.unwrap_or(1.0),
+            self.zoom_source.unwrap_or("default")
         );
     }
 }
@@ -2316,20 +2348,38 @@ mod tests {
     }
 
     #[test]
-    fn parse_zoom_handles_flags_env_and_bounds() {
+    fn validate_zoom_accepts_only_spec_range() {
+        assert_eq!(validate_zoom("0.5"), Some(0.5));
+        assert_eq!(validate_zoom(" 1.25 "), Some(1.25));
+        assert_eq!(validate_zoom("0.25"), Some(0.25));
+        assert_eq!(validate_zoom("2.0"), Some(2.0));
+        assert_eq!(validate_zoom("0"), None);
+        assert_eq!(validate_zoom("0.2"), None);
+        assert_eq!(validate_zoom("2.5"), None);
+        assert_eq!(validate_zoom("NaN"), None);
+        assert_eq!(validate_zoom("inf"), None);
+        assert_eq!(validate_zoom("abc"), None);
+    }
+
+    #[test]
+    fn parse_zoom_setting_prefers_flag_then_env_then_default() {
         let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         // 命令行 --zoom 优先于环境变量。
-        assert_eq!(parse_zoom(&a(&["--zoom", "0.5", "/repo"]), Some("2")), Some(0.5));
+        assert_eq!(parse_zoom_setting(&a(&["--zoom", "0.5", "/repo"]), Some("2")), (0.5, "flag"));
         // --zoom=0.75 形式。
-        assert_eq!(parse_zoom(&a(&["--zoom=0.75"]), None), Some(0.75));
+        assert_eq!(parse_zoom_setting(&a(&["--zoom=0.75"]), None), (0.75, "flag"));
         // 只有环境变量。
-        assert_eq!(parse_zoom(&a(&["/repo"]), Some("0.5")), Some(0.5));
-        // 都没有 -> None（1.0）。
-        assert_eq!(parse_zoom(&a(&["/repo"]), None), None);
-        // 非法值忽略并回落 1.0；越界被夹到 [0.5, 3.0]。
-        assert_eq!(parse_zoom(&a(&["--zoom", "abc"]), None), None);
-        assert_eq!(parse_zoom(&[], Some("10")), Some(3.0));
-        assert_eq!(parse_zoom(&[], Some("0.1")), Some(0.5));
+        assert_eq!(parse_zoom_setting(&a(&["/repo"]), Some("0.5")), (0.5, "env"));
+        // 都没有 -> 1.0 / default。
+        assert_eq!(parse_zoom_setting(&a(&["/repo"]), None), (1.0, "default"));
+        // 命令行非法 -> 忽略并回落到环境变量。
+        assert_eq!(parse_zoom_setting(&a(&["--zoom", "0", "/repo"]), Some("0.5")), (0.5, "env"));
+        // 越界/NaN/inf 都忽略 -> default。
+        assert_eq!(parse_zoom_setting(&a(&["/repo"]), Some("NaN")), (1.0, "default"));
+        assert_eq!(parse_zoom_setting(&a(&["/repo"]), Some("inf")), (1.0, "default"));
+        assert_eq!(parse_zoom_setting(&a(&["--zoom", "abc"]), None), (1.0, "default"));
+        assert_eq!(parse_zoom_setting(&a(&[]), Some("10")), (1.0, "default"));
+        assert_eq!(parse_zoom_setting(&a(&[]), Some("0.1")), (1.0, "default"));
         // 位置参数：跳过 --zoom 及其值。
         assert_eq!(first_positional_arg(&a(&["--zoom", "0.5", "/repo"])), Some("/repo"));
         assert_eq!(first_positional_arg(&a(&["/repo"])), Some("/repo"));

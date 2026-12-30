@@ -109,7 +109,7 @@ mise exec -- cargo clippy --all-targets
 
 ## 已知遗留 / 待办
 
-- 界面缩放：默认 1.0。WSLg 等把屏幕按整数 2× 上报、且合成器只给 1100×720 可见窗的环境下，请显式传 `--zoom 0.5` 或设环境变量 `GITG_ZOOM=0.5`（只调用一次 set_zoom，幂等；宿主 exe 不设即 1.0）。启动日志会打印 [gitg] window=… scale_factor=… display_scale=… zoom=… applied_zoom=… monitor=…。
+- 界面缩放：默认 1.0。WSLg 等把屏幕按整数 2× 上报、且合成器只给 1100×720 可见窗的环境下，请显式传 `--zoom 0.5` 或设环境变量 `GITG_ZOOM=0.5`（取值限 0.25..=2.0，非法值忽略并 warning；命令行优先于环境变量；只调用一次 set_zoom，幂等；宿主 exe 不设即 1.0）。启动日志会打印 [gitg] window=… scale_factor=… display_scale=… zoom=… applied_zoom=… source=flag/env/default monitor=…。
 - 符号字形（▷ / ◐ 等）目前是碰字体里存在的码位，后续应改为 cpui 图标组件；
 
 ## 目录结构
