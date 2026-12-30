@@ -1,26 +1,27 @@
 //! 基于 `git2` 的 [`GitEngine`] 实现。
-//!
-//! 已实现只读路径以及本地暂存与提交操作；网络、
-//! 合并/变基与分支检出操作仍会返回
-//! [`GitErrorKind::Unsupported`]，留待后续任务补齐。
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
 
 use git2::{
-    BranchType, Delta, Diff, DiffFindOptions, DiffFlags, DiffFormat, DiffLineType, DiffOptions,
-    ErrorClass, ErrorCode, IndexAddOption, Oid, Repository, Sort, Status, StatusEntry,
-    StatusOptions, Tree,
+    build::CheckoutBuilder, AnnotatedCommit, BranchType, Cred, CredentialType, Delta, Diff,
+    DiffFindOptions, DiffFlags, DiffFormat, DiffLineType, DiffOptions, Direction, ErrorClass,
+    ErrorCode, FetchOptions, IndexAddOption, MergeOptions, Oid, PackBuilderStage, RebaseOptions,
+    RemoteCallbacks, Repository, RepositoryState, ResetType, Sort,
+    Status, StatusEntry, StatusOptions, Tree,
 };
 
 use super::engine::{GitEngine, GitError, GitErrorKind};
 use super::types::{
     BranchInfo, Capabilities, Change, CommitDetail, CommitFile, DiffArea, DiffLine, DiffLineKind,
     EdgeKind, EntryKind, FileDiff, FileStatus, GraphEdge, GraphRow, HeadState, Hunk, PullStrategy,
-    PushOptions, PushOutcome, RefBadge, RefKind, RepoOpState, Snapshot, SyncProgress, WorktreeInfo,
+    PushOptions, PushOutcome, RefBadge, RefKind, RepoOpState, Snapshot, SyncOp, SyncProgress,
+    WorktreeInfo,
 };
 
 /// [`FileDiff`] 中保留的最大 diff 行数。
@@ -388,6 +389,568 @@ impl Git2Engine {
             }
         }
         Ok(map)
+    }
+
+    fn fetch_remote(
+        &self,
+        remote: Option<&str>,
+        op: SyncOp,
+        progress: &mut dyn FnMut(SyncProgress),
+    ) -> Result<(), GitError> {
+        let name = remote.unwrap_or("origin");
+        let mut remote = self.repo.find_remote(name).map_err(|err| {
+            if err.code() == ErrorCode::NotFound {
+                GitError {
+                    kind: GitErrorKind::NotFound,
+                    user_message: format!("没有名为 {name} 的远程"),
+                }
+            } else {
+                remote_git_error(err)
+            }
+        })?;
+        emit_progress(progress, op, "开始", 0, None);
+        let shared = share_progress(progress);
+        let mut options = fetch_options(&self.repo, op, shared)?;
+        let refspecs: &[&str] = &[];
+        let result = remote.fetch(refspecs, Some(&mut options), None);
+        drop(options);
+        result.map_err(remote_git_error)?;
+        emit_progress(progress, op, "解析增量", 0, None);
+        emit_progress(progress, op, "更新引用", 0, None);
+        emit_progress(progress, op, "完成", 1, Some(1));
+        Ok(())
+    }
+
+    fn fast_forward_to(&self, target_oid: Oid, reflog_message: &str) -> Result<(), GitError> {
+        let target = self.repo.find_commit(target_oid).map_err(git_error)?;
+        let mut checkout = CheckoutBuilder::new();
+        checkout.safe();
+        self.repo
+            .checkout_tree(target.as_object(), Some(&mut checkout))
+            .map_err(checkout_git_error)?;
+        if let Some(branch) = self.current_branch_name() {
+            let refname = format!("refs/heads/{branch}");
+            self.repo
+                .reference(&refname, target_oid, true, reflog_message)
+                .map_err(git_error)?;
+            self.repo.set_head(&refname).map_err(git_error)?;
+        } else {
+            self.repo
+                .set_head_detached(target_oid)
+                .map_err(git_error)?;
+        }
+        Ok(())
+    }
+
+    fn resolve_branch_annotated(
+        &self,
+        branch: &str,
+    ) -> Result<(AnnotatedCommit<'_>, bool), GitError> {
+        for (prefix, is_remote) in [("refs/heads/", false), ("refs/remotes/", true)] {
+            let full = format!("{prefix}{branch}");
+            if let Ok(reference) = self.repo.find_reference(&full) {
+                if let Ok(commit) = reference.peel_to_commit() {
+                    let annotated = self
+                        .repo
+                        .find_annotated_commit(commit.id())
+                        .map_err(git_error)?;
+                    return Ok((annotated, is_remote));
+                }
+            }
+        }
+        Err(GitError {
+            kind: GitErrorKind::NotFound,
+            user_message: format!("找不到分支：{branch}"),
+        })
+    }
+
+    fn clear_merge_state(&self) {
+        let _ = self.repo.cleanup_state();
+        let git_dir = self.repo.path();
+        for name in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "ORIG_HEAD"] {
+            let _ = fs::remove_file(git_dir.join(name));
+        }
+    }
+
+    fn merge_into_current(&self, branch: &str) -> Result<(), GitError> {
+        let (annotated, is_remote) = self.resolve_branch_annotated(branch)?;
+        let target_oid = annotated.id();
+        let (analysis, _preference) = self
+            .repo
+            .merge_analysis(&[&annotated])
+            .map_err(git_error)?;
+        if analysis.is_up_to_date() {
+            return Ok(());
+        }
+        if analysis.is_fast_forward() || analysis.is_unborn() {
+            return self.fast_forward_to(target_oid, "merge: fast-forward");
+        }
+        if !analysis.is_normal() {
+            return Err(GitError {
+                kind: GitErrorKind::Other,
+                user_message: "无法合并：无法分析合并结果".to_string(),
+            });
+        }
+
+        let orig_head = self.repo.head().ok().and_then(|head| head.target());
+        let head_commit = self
+            .repo
+            .head()
+            .map_err(git_error)?
+            .peel_to_commit()
+            .map_err(git_error)?;
+        let target_commit = self.repo.find_commit(target_oid).map_err(git_error)?;
+        let git_dir = self.repo.path();
+
+        let _ = self.repo.cleanup_state();
+        let _ = fs::remove_file(git_dir.join("ORIG_HEAD"));
+
+        let mut merge_options = MergeOptions::new();
+        self.repo
+            .merge(&[&annotated], Some(&mut merge_options), None)
+            .map_err(checkout_git_error)?;
+
+        let message = if is_remote {
+            format!("Merge remote-tracking branch '{branch}'")
+        } else {
+            format!("Merge branch '{branch}'")
+        };
+        let merge_head_path = git_dir.join("MERGE_HEAD");
+        fs::write(&merge_head_path, format!("{target_oid}\n"))
+            .map_err(|err| io_error(&merge_head_path, err))?;
+        let merge_msg_path = git_dir.join("MERGE_MSG");
+        fs::write(&merge_msg_path, format!("{message}\n"))
+            .map_err(|err| io_error(&merge_msg_path, err))?;
+        if let Some(orig) = orig_head {
+            let orig_path = git_dir.join("ORIG_HEAD");
+            fs::write(&orig_path, format!("{orig}\n"))
+                .map_err(|err| io_error(&orig_path, err))?;
+        }
+
+        let mut index = self.repo.index().map_err(git_error)?;
+        if index.has_conflicts() {
+            return Ok(());
+        }
+
+        let tree_oid = index.write_tree().map_err(git_error)?;
+        index.write().map_err(git_error)?;
+        let tree = self.repo.find_tree(tree_oid).map_err(git_error)?;
+        let signature = self.repo.signature().map_err(signature_error)?;
+        let commit_message =
+            read_trimmed(merge_msg_path).unwrap_or_else(|| message.clone());
+        self.repo
+            .commit(
+                Some("HEAD"),
+                &signature,
+                &signature,
+                &commit_message,
+                &tree,
+                &[&head_commit, &target_commit],
+            )
+            .map_err(git_error)?;
+        self.clear_merge_state();
+        Ok(())
+    }
+
+    fn rebase_onto(&self, onto: &str) -> Result<(), GitError> {
+        let (annotated, _is_remote) = self.resolve_branch_annotated(onto)?;
+        let mut options = RebaseOptions::new();
+        let rebase = self
+            .repo
+            .rebase(None, Some(&annotated), None, Some(&mut options))
+            .map_err(rebase_git_error)?;
+        self.drive_rebase(rebase, false)
+    }
+
+    fn drive_rebase(
+        &self,
+        mut rebase: git2::Rebase<'_>,
+        resume_current: bool,
+    ) -> Result<(), GitError> {
+        let signature = self.repo.signature().map_err(signature_error)?;
+        if resume_current && rebase.operation_current().is_some() {
+            let index = self.repo.index().map_err(git_error)?;
+            if index.has_conflicts() {
+                return Err(conflict_error(&index));
+            }
+            match rebase.commit(None, &signature, None) {
+                Ok(_) => {}
+                Err(err) if err.code() == ErrorCode::Applied => {}
+                Err(err) => return Err(rebase_git_error(err)),
+            }
+        }
+
+        loop {
+            match rebase.next() {
+                Some(Ok(_operation)) => {
+                    let index = self.repo.index().map_err(git_error)?;
+                    if index.has_conflicts() {
+                        return Ok(());
+                    }
+                    match rebase.commit(None, &signature, None) {
+                        Ok(_) => {}
+                        Err(err) if err.code() == ErrorCode::Applied => continue,
+                        Err(err) => return Err(rebase_git_error(err)),
+                    }
+                }
+                Some(Err(err)) => {
+                    let index = self.repo.index().map_err(git_error)?;
+                    if index.has_conflicts()
+                        || matches!(err.code(), ErrorCode::Conflict | ErrorCode::Unmerged)
+                    {
+                        return Ok(());
+                    }
+                    return Err(rebase_git_error(err));
+                }
+                None => {
+                    rebase.finish(Some(&signature)).map_err(rebase_git_error)?;
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    fn continue_op_impl(&mut self) -> Result<(), GitError> {
+        let git_dir = self.repo.path().to_path_buf();
+        if git_dir.join("MERGE_HEAD").is_file() {
+            let mut index = self.repo.index().map_err(git_error)?;
+            if index.has_conflicts() {
+                return Err(conflict_error(&index));
+            }
+            let tree_oid = index.write_tree().map_err(git_error)?;
+            index.write().map_err(git_error)?;
+            let tree = self.repo.find_tree(tree_oid).map_err(git_error)?;
+            let signature = self.repo.signature().map_err(signature_error)?;
+            let message = read_trimmed(git_dir.join("MERGE_MSG"))
+                .unwrap_or_else(|| "Merge commit".to_string());
+            let head_commit = self
+                .repo
+                .head()
+                .map_err(git_error)?
+                .peel_to_commit()
+                .map_err(git_error)?;
+            let merge_head_oid = read_trimmed(git_dir.join("MERGE_HEAD")).and_then(|text| {
+                text.lines()
+                    .next()
+                    .and_then(|line| Oid::from_str(line.trim()).ok())
+            });
+            let merge_head_commit = match merge_head_oid {
+                Some(oid) => Some(self.repo.find_commit(oid).map_err(git_error)?),
+                None => None,
+            };
+            let mut parents: Vec<&git2::Commit<'_>> = vec![&head_commit];
+            if let Some(merge_head) = &merge_head_commit {
+                parents.push(merge_head);
+            }
+            self.repo
+                .commit(
+                    Some("HEAD"),
+                    &signature,
+                    &signature,
+                    &message,
+                    &tree,
+                    &parents,
+                )
+                .map_err(git_error)?;
+            self.clear_merge_state();
+            return Ok(());
+        }
+
+        if git_dir.join("rebase-merge").is_dir() || git_dir.join("rebase-apply").is_dir() {
+            let index = self.repo.index().map_err(git_error)?;
+            if index.has_conflicts() {
+                return Err(conflict_error(&index));
+            }
+            let rebase = self.repo.open_rebase(None).map_err(rebase_git_error)?;
+            return self.drive_rebase(rebase, true);
+        }
+
+        Err(GitError {
+            kind: GitErrorKind::NotFound,
+            user_message: "没有进行中的操作".to_string(),
+        })
+    }
+
+    fn abort_op_impl(&mut self) -> Result<(), GitError> {
+        let git_dir = self.repo.path().to_path_buf();
+        if git_dir.join("MERGE_HEAD").is_file() {
+            let orig_oid = read_trimmed(git_dir.join("ORIG_HEAD"))
+                .and_then(|text| Oid::from_str(text.trim()).ok())
+                .or_else(|| self.repo.head().ok().and_then(|head| head.target()));
+            if let Some(oid) = orig_oid {
+                let commit = self.repo.find_commit(oid).map_err(git_error)?;
+                self.repo
+                    .reset(commit.as_object(), ResetType::Hard, None)
+                    .map_err(checkout_git_error)?;
+            }
+            self.clear_merge_state();
+            return Ok(());
+        }
+
+        if git_dir.join("rebase-merge").is_dir() || git_dir.join("rebase-apply").is_dir() {
+            match self.repo.open_rebase(None) {
+                Ok(mut rebase) => {
+                    rebase.abort().map_err(rebase_git_error)?;
+                }
+                Err(_) => {
+                    let _ = self.repo.cleanup_state();
+                    let _ = fs::remove_dir_all(git_dir.join("rebase-merge"));
+                    let _ = fs::remove_dir_all(git_dir.join("rebase-apply"));
+                }
+            }
+            return Ok(());
+        }
+
+        Err(GitError {
+            kind: GitErrorKind::NotFound,
+            user_message: "没有进行中的操作".to_string(),
+        })
+    }
+
+    fn push_impl(
+        &self,
+        opts: PushOptions,
+        progress: &mut dyn FnMut(SyncProgress),
+    ) -> Result<PushOutcome, GitError> {
+        let branch = self.current_branch_name().ok_or_else(|| GitError {
+            kind: GitErrorKind::Other,
+            user_message: "detached HEAD 不能推送，请先切换到本地分支".to_string(),
+        })?;
+        let local_branch = self
+            .repo
+            .find_branch(&branch, BranchType::Local)
+            .map_err(|_| GitError {
+                kind: GitErrorKind::NotFound,
+                user_message: format!("当前分支不是本地分支：{branch}"),
+            })?;
+        let local_oid = local_branch.get().target().ok_or_else(|| GitError {
+            kind: GitErrorKind::NotFound,
+            user_message: "当前分支没有可推送的提交".to_string(),
+        })?;
+
+        let upstream_branch = local_branch.upstream().ok();
+        let upstream_name = upstream_branch
+            .as_ref()
+            .and_then(|upstream| upstream.name().ok().flatten().map(str::to_string));
+        let configured_remote = self
+            .repo
+            .config()
+            .ok()
+            .and_then(|config| config.get_string(&format!("branch.{branch}.remote")).ok());
+        let remote_name = if upstream_branch.is_some() {
+            configured_remote
+                .filter(|name| !name.is_empty())
+                .or_else(|| {
+                    upstream_name.as_ref().and_then(|name| {
+                        name.split_once('/')
+                            .map(|(remote, _)| remote.to_string())
+                    })
+                })
+                .unwrap_or_else(|| "origin".to_string())
+        } else {
+            "origin".to_string()
+        };
+
+        let mut remote = self.repo.find_remote(&remote_name).map_err(|err| {
+            if err.code() == ErrorCode::NotFound {
+                GitError {
+                    kind: GitErrorKind::NotFound,
+                    user_message: format!("没有名为 {remote_name} 的远程"),
+                }
+            } else {
+                remote_git_error(err)
+            }
+        })?;
+        let tracking_ref_name = format!("refs/remotes/{remote_name}/{branch}");
+        let tracking_oid = self
+            .repo
+            .find_reference(&tracking_ref_name)
+            .ok()
+            .and_then(|reference| reference.target());
+        let up_to_date = tracking_oid == Some(local_oid);
+        let remote_ahead = self.remote_ahead_count(local_oid, tracking_oid);
+
+        emit_progress(progress, SyncOp::Push, "开始", 0, None);
+
+        if opts.force_with_lease {
+            remote.connect(Direction::Fetch).map_err(remote_git_error)?;
+            let remote_tip = remote.list().ok().and_then(|heads| {
+                heads
+                    .iter()
+                    .find(|head| head.name() == format!("refs/heads/{branch}"))
+                    .map(|head| head.oid())
+            });
+            let _ = remote.disconnect();
+            let lease_ok = matches!(
+                (remote_tip, tracking_oid),
+                (Some(remote_oid), Some(tracked_oid)) if remote_oid == tracked_oid
+            );
+            if !lease_ok {
+                return Ok(PushOutcome::RejectedNonFastForward { remote_ahead });
+            }
+        }
+
+        let refspec = if opts.force_with_lease {
+            format!("+refs/heads/{branch}:refs/heads/{branch}")
+        } else {
+            format!("refs/heads/{branch}:refs/heads/{branch}")
+        };
+
+        let shared = share_progress(progress);
+        let rejected: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let rejected_callback = Rc::clone(&rejected);
+        let mut callbacks = RemoteCallbacks::new();
+        {
+            let mut config = self.repo.config().map_err(git_error)?;
+            let snapshot = config.snapshot().map_err(git_error)?;
+            callbacks.credentials(credentials_callback(snapshot));
+        }
+        let shared_push = Rc::clone(&shared);
+        callbacks.push_transfer_progress(move |current, total, _bytes| {
+            emit_shared_progress(
+                &shared_push,
+                SyncOp::Push,
+                "写入对象",
+                current as u64,
+                Some(total as u64),
+            );
+        });
+        let shared_pack = Rc::clone(&shared);
+        callbacks.pack_progress(move |stage, current, total| {
+            let name = match stage {
+                PackBuilderStage::AddingObjects => "计数对象",
+                PackBuilderStage::Deltafication => "压缩对象",
+            };
+            emit_shared_progress(
+                &shared_pack,
+                SyncOp::Push,
+                name,
+                current as u64,
+                Some(total as u64),
+            );
+        });
+        callbacks.push_update_reference(move |_refname, status| {
+            if let Some(status) = status {
+                if let Ok(mut slot) = rejected_callback.try_borrow_mut() {
+                    *slot = Some(status.to_string());
+                }
+            }
+            Ok(())
+        });
+
+        let mut push_options = git2::PushOptions::new();
+        push_options.remote_callbacks(callbacks);
+        let push_result = remote.push(&[refspec.as_str()], Some(&mut push_options));
+        drop(push_options);
+        drop(shared);
+
+        if let Err(err) = push_result {
+            if err.code() == ErrorCode::NotFastForward {
+                return Ok(PushOutcome::RejectedNonFastForward { remote_ahead });
+            }
+            return Err(remote_git_error(err));
+        }
+
+        emit_progress(progress, SyncOp::Push, "更新远端引用", 0, None);
+        emit_progress(progress, SyncOp::Push, "完成", 1, Some(1));
+
+        let rejected_status = rejected.try_borrow().ok().and_then(|slot| slot.clone());
+        if rejected_status.is_some() {
+            return Ok(PushOutcome::RejectedNonFastForward { remote_ahead });
+        }
+        if up_to_date {
+            return Ok(PushOutcome::UpToDate);
+        }
+
+        {
+            let mut config = self.repo.config().map_err(git_error)?;
+            config
+                .set_str(&format!("branch.{branch}.remote"), &remote_name)
+                .map_err(git_error)?;
+            config
+                .set_str(
+                    &format!("branch.{branch}.merge"),
+                    &format!("refs/heads/{branch}"),
+                )
+                .map_err(git_error)?;
+        }
+        self.repo
+            .reference(&tracking_ref_name, local_oid, true, "push")
+            .map_err(git_error)?;
+        Ok(PushOutcome::Pushed)
+    }
+
+    fn remote_ahead_count(&self, local_oid: Oid, tracking_oid: Option<Oid>) -> Option<usize> {
+        let tracked = tracking_oid?;
+        self.repo
+            .graph_ahead_behind(local_oid, tracked)
+            .ok()
+            .map(|(_ahead, behind)| behind)
+    }
+
+    fn checkout_branch_impl(&self, branch: &str) -> Result<(), GitError> {
+        if self.repo.state() != RepositoryState::Clean {
+            return Err(GitError {
+                kind: GitErrorKind::Conflict,
+                user_message: "仓库有进行中的合并或变基操作，无法切换分支".to_string(),
+            });
+        }
+        let local_refname = format!("refs/heads/{branch}");
+        let remote_refname = format!("refs/remotes/{branch}");
+        let (commit, local_name, remote_upstream) =
+            if let Ok(reference) = self.repo.find_reference(&local_refname) {
+                let commit = reference.peel_to_commit().map_err(git_error)?;
+                (commit, branch.to_string(), None)
+            } else if let Ok(reference) = self.repo.find_reference(&remote_refname) {
+                let commit = reference.peel_to_commit().map_err(git_error)?;
+                let short = branch
+                    .split_once('/')
+                    .map(|(_remote, rest)| rest)
+                    .unwrap_or(branch)
+                    .to_string();
+                if short.is_empty() {
+                    return Err(GitError {
+                        kind: GitErrorKind::NotFound,
+                        user_message: format!("找不到分支：{branch}"),
+                    });
+                }
+                (commit, short, Some(branch.to_string()))
+            } else {
+                return Err(GitError {
+                    kind: GitErrorKind::NotFound,
+                    user_message: format!("找不到分支：{branch}"),
+                });
+            };
+
+        let mut checkout = CheckoutBuilder::new();
+        checkout.safe();
+        self.repo
+            .checkout_tree(commit.as_object(), Some(&mut checkout))
+            .map_err(checkout_git_error)?;
+
+        if let Some(upstream) = remote_upstream {
+            if self
+                .repo
+                .find_branch(&local_name, BranchType::Local)
+                .is_err()
+            {
+                self.repo
+                    .branch(&local_name, &commit, false)
+                    .map_err(git_error)?;
+            }
+            let mut local_branch = self
+                .repo
+                .find_branch(&local_name, BranchType::Local)
+                .map_err(git_error)?;
+            local_branch
+                .set_upstream(Some(&upstream))
+                .map_err(git_error)?;
+        }
+
+        self.repo
+            .set_head(&format!("refs/heads/{local_name}"))
+            .map_err(git_error)?;
+        Ok(())
     }
 }
 
@@ -1082,48 +1645,102 @@ impl GitEngine for Git2Engine {
         Ok(RepoOpState::None)
     }
 
-    fn checkout_branch(&mut self, _branch: &str) -> Result<(), GitError> {
-        Err(unsupported("checkout_branch"))
+    fn checkout_branch(&mut self, branch: &str) -> Result<(), GitError> {
+        self.checkout_branch_impl(branch)
     }
 
     fn fetch(
         &mut self,
-        _remote: Option<&str>,
-        _progress: &mut dyn FnMut(SyncProgress),
+        remote: Option<&str>,
+        progress: &mut dyn FnMut(SyncProgress),
     ) -> Result<(), GitError> {
-        Err(unsupported("fetch"))
+        self.fetch_remote(remote, SyncOp::Fetch, progress)
     }
 
     fn pull(
         &mut self,
-        _strategy: PullStrategy,
-        _progress: &mut dyn FnMut(SyncProgress),
+        strategy: PullStrategy,
+        progress: &mut dyn FnMut(SyncProgress),
     ) -> Result<(), GitError> {
-        Err(unsupported("pull"))
+        self.fetch_remote(None, SyncOp::Pull, progress)?;
+        let no_upstream = || GitError {
+            kind: GitErrorKind::NotFound,
+            user_message: "当前分支没有上游，请先推送并设置上游".to_string(),
+        };
+        let branch_name = self.current_branch_name().ok_or_else(no_upstream)?;
+        let local_branch = self
+            .repo
+            .find_branch(&branch_name, BranchType::Local)
+            .map_err(git_error)?;
+        let upstream_branch = local_branch.upstream().map_err(|_| no_upstream())?;
+        let upstream_name = upstream_branch
+            .name()
+            .map_err(git_error)?
+            .ok_or_else(no_upstream)?
+            .to_string();
+        let local_oid = local_branch
+            .get()
+            .target()
+            .ok_or_else(no_upstream)?;
+        let upstream_oid = upstream_branch
+            .get()
+            .target()
+            .ok_or_else(no_upstream)?;
+        let (ahead, behind) = self
+            .repo
+            .graph_ahead_behind(local_oid, upstream_oid)
+            .map_err(git_error)?;
+
+        match strategy {
+            PullStrategy::FfOnly => {
+                if behind == 0 {
+                    return Ok(());
+                }
+                if ahead > 0 {
+                    return Err(GitError {
+                        kind: GitErrorKind::NonFastForward,
+                        user_message: "分支已分叉，不能用仅快进，请改用合并或变基".to_string(),
+                    });
+                }
+                self.fast_forward_to(upstream_oid, "pull: fast-forward")?;
+                emit_progress(progress, SyncOp::Pull, "合并", 1, Some(1));
+                Ok(())
+            }
+            PullStrategy::Merge => {
+                self.merge_into_current(&upstream_name)?;
+                emit_progress(progress, SyncOp::Pull, "合并", 1, Some(1));
+                Ok(())
+            }
+            PullStrategy::Rebase => {
+                self.rebase_onto(&upstream_name)?;
+                emit_progress(progress, SyncOp::Pull, "变基", 1, Some(1));
+                Ok(())
+            }
+        }
     }
 
     fn push(
         &mut self,
-        _opts: PushOptions,
-        _progress: &mut dyn FnMut(SyncProgress),
+        opts: PushOptions,
+        progress: &mut dyn FnMut(SyncProgress),
     ) -> Result<PushOutcome, GitError> {
-        Err(unsupported("push"))
+        self.push_impl(opts, progress)
     }
 
-    fn merge(&mut self, _branch: &str) -> Result<(), GitError> {
-        Err(unsupported("merge"))
+    fn merge(&mut self, branch: &str) -> Result<(), GitError> {
+        self.merge_into_current(branch)
     }
 
-    fn rebase(&mut self, _onto: &str) -> Result<(), GitError> {
-        Err(unsupported("rebase"))
+    fn rebase(&mut self, onto: &str) -> Result<(), GitError> {
+        self.rebase_onto(onto)
     }
 
     fn continue_op(&mut self) -> Result<(), GitError> {
-        Err(unsupported("continue_op"))
+        self.continue_op_impl()
     }
 
     fn abort_op(&mut self) -> Result<(), GitError> {
-        Err(unsupported("abort_op"))
+        self.abort_op_impl()
     }
 
     fn capabilities(&mut self) -> Capabilities {
@@ -1404,11 +2021,167 @@ fn path_not_found(path: &Path) -> GitError {
     }
 }
 
-fn unsupported(operation: &str) -> GitError {
+fn signature_error(err: git2::Error) -> GitError {
     GitError {
-        kind: GitErrorKind::Unsupported,
-        user_message: format!("{operation} is not supported yet"),
+        kind: GitErrorKind::Other,
+        user_message: format!(
+            "无法获取提交身份：请先配置 git config user.name 和 git config user.email（{}）",
+            err.message()
+        ),
     }
+}
+
+fn remote_git_error(err: git2::Error) -> GitError {
+    if err.code() == ErrorCode::Auth {
+        GitError {
+            kind: GitErrorKind::Auth,
+            user_message: format!(
+                "认证失败：请检查 credential helper、令牌或 ssh-agent（{}）",
+                err.message()
+            ),
+        }
+    } else {
+        git_error(err)
+    }
+}
+
+fn rebase_git_error(err: git2::Error) -> GitError {
+    if matches!(err.code(), ErrorCode::Conflict | ErrorCode::Unmerged) {
+        GitError {
+            kind: GitErrorKind::Conflict,
+            user_message: format!("变基遇到冲突：{}", err.message()),
+        }
+    } else {
+        git_error(err)
+    }
+}
+
+fn checkout_git_error(err: git2::Error) -> GitError {
+    let mapped = git_error(err);
+    match mapped.kind {
+        GitErrorKind::Conflict => GitError {
+            kind: GitErrorKind::Conflict,
+            user_message: format!("无法更新工作区：{}", mapped.user_message),
+        },
+        _ => GitError {
+            kind: mapped.kind,
+            user_message: format!(
+                "无法更新工作区（可能存在未提交改动）：{}",
+                mapped.user_message
+            ),
+        },
+    }
+}
+
+fn conflict_error(index: &git2::Index) -> GitError {
+    let count = index
+        .conflicts()
+        .map(|conflicts| conflicts.filter_map(Result::ok).count())
+        .unwrap_or(0)
+        .max(1);
+    GitError {
+        kind: GitErrorKind::Conflict,
+        user_message: format!("还有 {count} 个冲突未解决"),
+    }
+}
+
+fn progress_percent(done: u64, total: Option<u64>) -> Option<u8> {
+    total
+        .filter(|total| *total > 0)
+        .map(|total| ((done.saturating_mul(100)) / total).min(255) as u8)
+}
+
+fn emit_progress(
+    progress: &mut dyn FnMut(SyncProgress),
+    op: SyncOp,
+    stage: &str,
+    done: u64,
+    total: Option<u64>,
+) {
+    progress(SyncProgress {
+        op,
+        stage: stage.to_string(),
+        done,
+        total,
+        percent: progress_percent(done, total),
+    });
+}
+
+type SharedProgress<'a> = Rc<RefCell<&'a mut dyn FnMut(SyncProgress)>>;
+
+fn share_progress<'a>(progress: &'a mut dyn FnMut(SyncProgress)) -> SharedProgress<'a> {
+    Rc::new(RefCell::new(progress))
+}
+
+fn emit_shared_progress(
+    shared: &SharedProgress<'_>,
+    op: SyncOp,
+    stage: &str,
+    done: u64,
+    total: Option<u64>,
+) {
+    if let Ok(mut progress) = shared.try_borrow_mut() {
+        emit_progress(&mut **progress, op, stage, done, total);
+    }
+}
+
+fn credentials_callback(
+    config: git2::Config,
+) -> impl FnMut(&str, Option<&str>, CredentialType) -> Result<Cred, git2::Error> {
+    move |url, username, _allowed| {
+        let http = url.starts_with("https://") || url.starts_with("http://");
+        if !http {
+            if let Some(user) = username {
+                if let Ok(credential) = Cred::ssh_key_from_agent(user) {
+                    return Ok(credential);
+                }
+            }
+        }
+        if let Ok(credential) = Cred::credential_helper(&config, url, username) {
+            return Ok(credential);
+        }
+        Cred::default()
+    }
+}
+
+fn fetch_options<'a>(
+    repo: &Repository,
+    op: SyncOp,
+    shared: SharedProgress<'a>,
+) -> Result<FetchOptions<'a>, GitError> {
+    let mut config = repo.config().map_err(git_error)?;
+    let snapshot = config.snapshot().map_err(git_error)?;
+    let mut callbacks = RemoteCallbacks::new();
+    callbacks.credentials(credentials_callback(snapshot));
+    let shared_transfer = Rc::clone(&shared);
+    callbacks.transfer_progress(move |progress| {
+        let total = progress.total_objects() as u64;
+        emit_shared_progress(
+            &shared_transfer,
+            op,
+            "接收对象",
+            progress.received_objects() as u64,
+            Some(total),
+        );
+        true
+    });
+    let shared_pack = Rc::clone(&shared);
+    callbacks.pack_progress(move |stage, current, total| {
+        let name = match stage {
+            PackBuilderStage::AddingObjects => "计数对象",
+            PackBuilderStage::Deltafication => "压缩对象",
+        };
+        emit_shared_progress(
+            &shared_pack,
+            op,
+            name,
+            current as u64,
+            Some(total as u64),
+        );
+    });
+    let mut options = FetchOptions::new();
+    options.remote_callbacks(callbacks);
+    Ok(options)
 }
 
 fn parse_oid(oid: &str) -> Result<Oid, GitError> {
@@ -3308,5 +4081,700 @@ mod tests {
         }
         assert!(saw_snapshot && saw_meta);
         handle.shutdown();
+    }
+    struct RemoteFixture {
+        _root: TempDir,
+        bare: PathBuf,
+        a_dir: PathBuf,
+        b_dir: PathBuf,
+        repo_a: Repository,
+        repo_b: Repository,
+        branch: String,
+        base: Oid,
+    }
+
+    fn configure_test_repo(repo: &Repository) {
+        let mut config = repo.config().unwrap();
+        config.set_str("user.name", "Test").unwrap();
+        config.set_str("user.email", "test@example.com").unwrap();
+    }
+
+    fn head_oid(repo: &Repository) -> Oid {
+        repo.head().unwrap().target().unwrap()
+    }
+
+    fn make_remote_and_seed() -> RemoteFixture {
+        let root = tempfile::tempdir().unwrap();
+        let bare = root.path().join("remote.git");
+        let bare_repo = Repository::init_bare(&bare).unwrap();
+
+        let seed_dir = root.path().join("seed");
+        let seed = Repository::init(&seed_dir).unwrap();
+        configure_test_repo(&seed);
+        write_file(&seed_dir, "base.txt", "base\n");
+        commit_all(&seed, "base");
+        let branch = seed.head().unwrap().shorthand().unwrap().to_string();
+        let base = head_oid(&seed);
+        seed.remote("origin", bare.to_str().unwrap()).unwrap();
+        {
+            let mut remote = seed.find_remote("origin").unwrap();
+            let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
+            remote.push(&[refspec.as_str()], None).unwrap();
+        }
+        drop(seed);
+        bare_repo
+            .set_head(&format!("refs/heads/{branch}"))
+            .unwrap();
+
+        let a_dir = root.path().join("a");
+        let b_dir = root.path().join("b");
+        let repo_a = Repository::clone(bare.to_str().unwrap(), &a_dir).unwrap();
+        configure_test_repo(&repo_a);
+        let repo_b = Repository::clone(bare.to_str().unwrap(), &b_dir).unwrap();
+        configure_test_repo(&repo_b);
+
+        RemoteFixture {
+            _root: root,
+            bare,
+            a_dir,
+            b_dir,
+            repo_a,
+            repo_b,
+            branch,
+            base,
+        }
+    }
+
+    #[test]
+    fn fetch_advances_remote_tracking_branch() {
+        let fixture = make_remote_and_seed();
+        let mut engine_a = Git2Engine::open(&fixture.a_dir).unwrap();
+        let mut engine_b = Git2Engine::open(&fixture.b_dir).unwrap();
+        write_file(&fixture.a_dir, "from-a.txt", "from a\n");
+        commit_all(&fixture.repo_a, "a commit");
+        let new_oid = head_oid(&fixture.repo_a);
+        let mut push_progress = Vec::new();
+        let outcome = engine_a
+            .push(PushOptions::default(), &mut |progress| push_progress.push(progress))
+            .unwrap();
+        assert_eq!(outcome, PushOutcome::Pushed);
+        assert!(!push_progress.is_empty());
+        assert!(push_progress.iter().all(|progress| progress.op == SyncOp::Push));
+
+        let mut fetch_progress = Vec::new();
+        engine_b
+            .fetch(None, &mut |progress| fetch_progress.push(progress))
+            .unwrap();
+        assert!(!fetch_progress.is_empty());
+        assert!(fetch_progress.iter().all(|progress| progress.op == SyncOp::Fetch));
+        let branches = engine_b.branches().unwrap();
+        let expected_remote = format!("origin/{}", fixture.branch);
+        let remote_branch = branches
+            .iter()
+            .find(|branch| branch.is_remote && branch.name == expected_remote)
+            .unwrap();
+        assert_eq!(remote_branch.oid, new_oid.to_string());
+    }
+
+    #[test]
+    fn first_push_sets_upstream_and_then_is_up_to_date() {
+        let fixture = make_remote_and_seed();
+        let branch = fixture.branch.clone();
+        {
+            let mut config = fixture.repo_a.config().unwrap();
+            let _ = config.remove(&format!("branch.{branch}.remote"));
+            let _ = config.remove(&format!("branch.{branch}.merge"));
+        }
+        if let Ok(mut reference) = fixture
+            .repo_a
+            .find_reference(&format!("refs/remotes/origin/{branch}"))
+        {
+            let _ = reference.delete();
+        }
+        write_file(&fixture.a_dir, "first.txt", "first\n");
+        commit_all(&fixture.repo_a, "first local");
+
+        let mut engine = Git2Engine::open(&fixture.a_dir).unwrap();
+        let outcome = engine.push(PushOptions::default(), &mut |_| {}).unwrap();
+        assert_eq!(outcome, PushOutcome::Pushed);
+
+        let branches = engine.branches().unwrap();
+        let main = branches
+            .iter()
+            .find(|branch_info| !branch_info.is_remote && branch_info.is_current)
+            .unwrap();
+        let expected_upstream = format!("origin/{branch}");
+        assert_eq!(main.upstream.as_deref(), Some(expected_upstream.as_str()));
+        let config = fixture.repo_a.config().unwrap();
+        assert_eq!(
+            config.get_string(&format!("branch.{branch}.remote")).unwrap(),
+            "origin"
+        );
+        assert_eq!(
+            config.get_string(&format!("branch.{branch}.merge")).unwrap(),
+            format!("refs/heads/{branch}")
+        );
+        let outcome2 = engine.push(PushOptions::default(), &mut |_| {}).unwrap();
+        assert_eq!(outcome2, PushOutcome::UpToDate);
+    }
+    #[test]
+    fn push_non_fast_forward_returns_rejected_outcome() {
+        let fixture = make_remote_and_seed();
+        let mut engine_a = Git2Engine::open(&fixture.a_dir).unwrap();
+        write_file(&fixture.a_dir, "a.txt", "a\n");
+        commit_all(&fixture.repo_a, "a1");
+        assert_eq!(
+            engine_a
+                .push(PushOptions::default(), &mut |_| {})
+                .unwrap(),
+            PushOutcome::Pushed
+        );
+        write_file(&fixture.b_dir, "b.txt", "b\n");
+        commit_all(&fixture.repo_b, "b1");
+        let mut engine_b = Git2Engine::open(&fixture.b_dir).unwrap();
+        let outcome = engine_b
+            .push(PushOptions::default(), &mut |_| {})
+            .unwrap();
+        match outcome {
+            PushOutcome::RejectedNonFastForward { remote_ahead } => {
+                assert!(remote_ahead.is_some())
+            }
+            other => panic!("expected rejected outcome, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn push_force_with_lease_precheck_and_forced_push() {
+        let fixture = make_remote_and_seed();
+        let branch = fixture.branch.clone();
+        let mut engine_a = Git2Engine::open(&fixture.a_dir).unwrap();
+        write_file(&fixture.a_dir, "a2.txt", "a2\n");
+        commit_all(&fixture.repo_a, "a2");
+        assert_eq!(
+            engine_a
+                .push(PushOptions::default(), &mut |_| {})
+                .unwrap(),
+            PushOutcome::Pushed
+        );
+        {
+            let mut engine_b = Git2Engine::open(&fixture.b_dir).unwrap();
+            engine_b.fetch(None, &mut |_| {}).unwrap();
+        }
+        {
+            let base_commit = fixture.repo_b.find_commit(fixture.base).unwrap();
+            fixture
+                .repo_b
+                .reset(base_commit.as_object(), ResetType::Hard, None)
+                .unwrap();
+            write_file(&fixture.b_dir, "b1.txt", "b1\n");
+            commit_all(&fixture.repo_b, "b1");
+        }
+        let b_oid = head_oid(&fixture.repo_b);
+        let mut engine_b = Git2Engine::open(&fixture.b_dir).unwrap();
+        let outcome = engine_b
+            .push(
+                PushOptions {
+                    force_with_lease: true,
+                    set_upstream: false,
+                },
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!(outcome, PushOutcome::Pushed);
+        let bare_repo = Repository::open_bare(&fixture.bare).unwrap();
+        let remote_refname = format!("refs/heads/{branch}");
+        assert_eq!(
+            bare_repo
+                .find_reference(&remote_refname)
+                .unwrap()
+                .target(),
+            Some(b_oid)
+        );
+
+        drop(engine_b);
+        engine_a.fetch(None, &mut |_| {}).unwrap();
+        {
+            let origin_oid = fixture
+                .repo_a
+                .find_reference(&format!("refs/remotes/origin/{branch}"))
+                .unwrap()
+                .target()
+                .unwrap();
+            let origin_commit = fixture.repo_a.find_commit(origin_oid).unwrap();
+            fixture
+                .repo_a
+                .reset(origin_commit.as_object(), ResetType::Hard, None)
+                .unwrap();
+        }
+        write_file(&fixture.a_dir, "a3.txt", "a3\n");
+        commit_all(&fixture.repo_a, "a3");
+        let a_new = head_oid(&fixture.repo_a);
+        drop(engine_a);
+        let mut engine_a = Git2Engine::open(&fixture.a_dir).unwrap();
+        assert_eq!(
+            engine_a
+                .push(PushOptions::default(), &mut |_| {})
+                .unwrap(),
+            PushOutcome::Pushed
+        );
+
+        let mut engine_b = Git2Engine::open(&fixture.b_dir).unwrap();
+        let outcome = engine_b
+            .push(
+                PushOptions {
+                    force_with_lease: true,
+                    set_upstream: false,
+                },
+                &mut |_| {},
+            )
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            PushOutcome::RejectedNonFastForward { .. }
+        ));
+        assert_eq!(
+            bare_repo
+                .find_reference(&remote_refname)
+                .unwrap()
+                .target(),
+            Some(a_new)
+        );
+    }
+
+    #[test]
+    fn pull_ff_only_fast_forwards_and_rejects_divergence() {
+        let fixture = make_remote_and_seed();
+        let mut engine_a = Git2Engine::open(&fixture.a_dir).unwrap();
+        let mut engine_b = Git2Engine::open(&fixture.b_dir).unwrap();
+        write_file(&fixture.a_dir, "update.txt", "v2\n");
+        commit_all(&fixture.repo_a, "update");
+        let a2 = head_oid(&fixture.repo_a);
+        assert_eq!(
+            engine_a
+                .push(PushOptions::default(), &mut |_| {})
+                .unwrap(),
+            PushOutcome::Pushed
+        );
+        let mut progress = Vec::new();
+        engine_b
+            .pull(PullStrategy::FfOnly, &mut |item| progress.push(item))
+            .unwrap();
+        assert_eq!(head_oid(&fixture.repo_b), a2);
+        assert_eq!(
+            fs::read_to_string(fixture.b_dir.join("update.txt")).unwrap(),
+            "v2\n"
+        );
+        assert!(progress.iter().any(|item| item.op == SyncOp::Pull));
+
+        let before = head_oid(&fixture.repo_b);
+        engine_b.pull(PullStrategy::FfOnly, &mut |_| {}).unwrap();
+        assert_eq!(head_oid(&fixture.repo_b), before);
+
+        write_file(&fixture.b_dir, "b-local.txt", "local\n");
+        commit_all(&fixture.repo_b, "b local");
+        let b_local = head_oid(&fixture.repo_b);
+        write_file(&fixture.a_dir, "a-next.txt", "next\n");
+        commit_all(&fixture.repo_a, "a next");
+        assert_eq!(
+            engine_a
+                .push(PushOptions::default(), &mut |_| {})
+                .unwrap(),
+            PushOutcome::Pushed
+        );
+        let err = engine_b
+            .pull(PullStrategy::FfOnly, &mut |_| {})
+            .unwrap_err();
+        assert_eq!(err.kind, GitErrorKind::NonFastForward);
+        assert_eq!(head_oid(&fixture.repo_b), b_local);
+    }
+
+    #[test]
+    fn pull_merge_handles_clean_merge_and_conflict_continue() {
+        let fixture = make_remote_and_seed();
+        let mut engine_a = Git2Engine::open(&fixture.a_dir).unwrap();
+        write_file(&fixture.b_dir, "b.txt", "b\n");
+        commit_all(&fixture.repo_b, "b local");
+        let b_local = head_oid(&fixture.repo_b);
+        write_file(&fixture.a_dir, "a.txt", "a\n");
+        commit_all(&fixture.repo_a, "a remote");
+        let a_remote = head_oid(&fixture.repo_a);
+        assert_eq!(
+            engine_a
+                .push(PushOptions::default(), &mut |_| {})
+                .unwrap(),
+            PushOutcome::Pushed
+        );
+        let mut engine_b = Git2Engine::open(&fixture.b_dir).unwrap();
+        engine_b
+            .pull(PullStrategy::Merge, &mut |_| {})
+            .unwrap();
+        assert_eq!(engine_b.op_state().unwrap(), RepoOpState::None);
+        let rows = engine_b.graph(5).unwrap();
+        assert_eq!(rows[0].parents.len(), 2);
+        assert_eq!(rows[0].parents[0], b_local.to_string());
+        assert_eq!(rows[0].parents[1], a_remote.to_string());
+        assert_eq!(fs::read_to_string(fixture.b_dir.join("a.txt")).unwrap(), "a\n");
+        assert_eq!(fs::read_to_string(fixture.b_dir.join("b.txt")).unwrap(), "b\n");
+
+        let fixture = make_remote_and_seed();
+        let branch = fixture.branch.clone();
+        let mut engine_a = Git2Engine::open(&fixture.a_dir).unwrap();
+        write_file(&fixture.a_dir, "conflict.txt", "remote\n");
+        commit_all(&fixture.repo_a, "remote change");
+        assert_eq!(
+            engine_a
+                .push(PushOptions::default(), &mut |_| {})
+                .unwrap(),
+            PushOutcome::Pushed
+        );
+        write_file(&fixture.b_dir, "conflict.txt", "local\n");
+        commit_all(&fixture.repo_b, "local change");
+        let b_before = head_oid(&fixture.repo_b);
+        let mut engine_b = Git2Engine::open(&fixture.b_dir).unwrap();
+        engine_b
+            .pull(PullStrategy::Merge, &mut |_| {})
+            .unwrap();
+        let snapshot = engine_b.snapshot().unwrap();
+        assert!(snapshot
+            .entries
+            .iter()
+            .any(|entry| entry.path == PathBuf::from("conflict.txt") && entry.conflict));
+        match engine_b.op_state().unwrap() {
+            RepoOpState::Merging { source, target } => {
+                assert_eq!(target, branch);
+                let remote_name = format!("origin/{branch}");
+                assert!(
+                    source == remote_name
+                        || source.chars().all(|character| character.is_ascii_hexdigit())
+                );
+            }
+            other => panic!("expected merging state, got {other:?}"),
+        }
+        let err = engine_b.continue_op().unwrap_err();
+        assert_eq!(err.kind, GitErrorKind::Conflict);
+        write_file(&fixture.b_dir, "conflict.txt", "resolved\n");
+        engine_b.stage(Path::new("conflict.txt")).unwrap();
+        engine_b.continue_op().unwrap();
+        assert_eq!(engine_b.op_state().unwrap(), RepoOpState::None);
+        let snapshot = engine_b.snapshot().unwrap();
+        assert!(snapshot.entries.iter().all(|entry| !entry.conflict));
+        let rows = engine_b.graph(5).unwrap();
+        assert_eq!(rows[0].parents.len(), 2);
+        assert_eq!(rows[0].parents[0], b_before.to_string());
+        assert_eq!(
+            fs::read_to_string(fixture.b_dir.join("conflict.txt")).unwrap(),
+            "resolved\n"
+        );
+    }
+
+    #[test]
+    fn abort_merge_restores_pre_merge_state() {
+        let fixture = make_remote_and_seed();
+        let mut engine_a = Git2Engine::open(&fixture.a_dir).unwrap();
+        write_file(&fixture.a_dir, "base.txt", "remote\n");
+        commit_all(&fixture.repo_a, "remote change");
+        assert_eq!(
+            engine_a
+                .push(PushOptions::default(), &mut |_| {})
+                .unwrap(),
+            PushOutcome::Pushed
+        );
+        write_file(&fixture.b_dir, "base.txt", "local\n");
+        commit_all(&fixture.repo_b, "local change");
+        let b_before = head_oid(&fixture.repo_b);
+        let mut engine_b = Git2Engine::open(&fixture.b_dir).unwrap();
+        engine_b
+            .pull(PullStrategy::Merge, &mut |_| {})
+            .unwrap();
+        assert!(matches!(
+            engine_b.op_state().unwrap(),
+            RepoOpState::Merging { .. }
+        ));
+        assert!(engine_b
+            .snapshot()
+            .unwrap()
+            .entries
+            .iter()
+            .any(|entry| entry.conflict));
+        engine_b.abort_op().unwrap();
+        assert_eq!(engine_b.op_state().unwrap(), RepoOpState::None);
+        let snapshot = engine_b.snapshot().unwrap();
+        assert!(snapshot.entries.iter().all(|entry| !entry.conflict));
+        let rows = engine_b.graph(5).unwrap();
+        assert_eq!(rows[0].hash, b_before.to_string());
+        assert_eq!(
+            fs::read_to_string(fixture.b_dir.join("base.txt")).unwrap(),
+            "local\n"
+        );
+    }
+
+    #[test]
+    fn pull_rebase_linearizes_and_handles_conflict_abort_and_continue() {
+        let fixture = make_remote_and_seed();
+        let mut engine_a = Git2Engine::open(&fixture.a_dir).unwrap();
+        write_file(&fixture.b_dir, "b.txt", "b\n");
+        commit_all(&fixture.repo_b, "b local");
+        write_file(&fixture.a_dir, "a.txt", "a\n");
+        commit_all(&fixture.repo_a, "a remote");
+        let a_remote = head_oid(&fixture.repo_a);
+        assert_eq!(
+            engine_a
+                .push(PushOptions::default(), &mut |_| {})
+                .unwrap(),
+            PushOutcome::Pushed
+        );
+        let mut engine_b = Git2Engine::open(&fixture.b_dir).unwrap();
+        engine_b
+            .pull(PullStrategy::Rebase, &mut |_| {})
+            .unwrap();
+        assert_eq!(engine_b.op_state().unwrap(), RepoOpState::None);
+        let rows = engine_b.graph(5).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].parents.len(), 1);
+        assert_eq!(rows[0].parents[0], a_remote.to_string());
+        assert_eq!(fs::read_to_string(fixture.b_dir.join("a.txt")).unwrap(), "a\n");
+        assert_eq!(fs::read_to_string(fixture.b_dir.join("b.txt")).unwrap(), "b\n");
+
+        let fixture = make_remote_and_seed();
+        let branch = fixture.branch.clone();
+        let mut engine_a = Git2Engine::open(&fixture.a_dir).unwrap();
+        write_file(&fixture.a_dir, "base.txt", "remote\n");
+        commit_all(&fixture.repo_a, "remote change");
+        let a_remote = head_oid(&fixture.repo_a);
+        assert_eq!(
+            engine_a
+                .push(PushOptions::default(), &mut |_| {})
+                .unwrap(),
+            PushOutcome::Pushed
+        );
+        write_file(&fixture.b_dir, "base.txt", "local\n");
+        commit_all(&fixture.repo_b, "local change");
+        let b_before = head_oid(&fixture.repo_b);
+        let mut engine_b = Git2Engine::open(&fixture.b_dir).unwrap();
+        engine_b
+            .pull(PullStrategy::Rebase, &mut |_| {})
+            .unwrap();
+        match engine_b.op_state().unwrap() {
+            RepoOpState::Rebasing { source, target } => {
+                assert_eq!(target, branch);
+                assert_eq!(source, short_hash(&a_remote.to_string()));
+            }
+            other => panic!("expected rebasing state, got {other:?}"),
+        }
+        assert!(engine_b
+            .snapshot()
+            .unwrap()
+            .entries
+            .iter()
+            .any(|entry| entry.conflict));
+        engine_b.abort_op().unwrap();
+        assert_eq!(engine_b.op_state().unwrap(), RepoOpState::None);
+        assert!(engine_b
+            .snapshot()
+            .unwrap()
+            .entries
+            .iter()
+            .all(|entry| !entry.conflict));
+        assert_eq!(engine_b.graph(5).unwrap()[0].hash, b_before.to_string());
+        assert_eq!(
+            fs::read_to_string(fixture.b_dir.join("base.txt")).unwrap(),
+            "local\n"
+        );
+
+        let mut engine_b = Git2Engine::open(&fixture.b_dir).unwrap();
+        engine_b
+            .pull(PullStrategy::Rebase, &mut |_| {})
+            .unwrap();
+        assert!(matches!(
+            engine_b.op_state().unwrap(),
+            RepoOpState::Rebasing { .. }
+        ));
+        write_file(&fixture.b_dir, "base.txt", "resolved\n");
+        engine_b.stage(Path::new("base.txt")).unwrap();
+        engine_b.continue_op().unwrap();
+        assert_eq!(engine_b.op_state().unwrap(), RepoOpState::None);
+        let rows = engine_b.graph(10).unwrap();
+        assert_eq!(rows[0].parents.len(), 1);
+        assert_eq!(rows[0].parents[0], a_remote.to_string());
+        assert_eq!(
+            fs::read_to_string(fixture.b_dir.join("base.txt")).unwrap(),
+            "resolved\n"
+        );
+        assert!(engine_b
+            .snapshot()
+            .unwrap()
+            .entries
+            .iter()
+            .all(|entry| !entry.conflict));
+    }
+
+    #[test]
+    fn checkout_branch_switches_files_and_refuses_overwrite() {
+        let (dir, repo) = init_repo();
+        write_file(dir.path(), "shared.txt", "base\n");
+        commit_all(&repo, "base");
+        let main_branch = repo.head().unwrap().shorthand().unwrap().to_string();
+        let base = head_oid(&repo);
+        repo.branch("b", &repo.find_commit(base).unwrap(), false)
+            .unwrap();
+        repo.set_head("refs/heads/b").unwrap();
+        let mut checkout = git2::build::CheckoutBuilder::new();
+        checkout.force();
+        repo.checkout_head(Some(&mut checkout)).unwrap();
+        write_file(dir.path(), "b.txt", "b only\n");
+        write_file(dir.path(), "shared.txt", "b\n");
+        commit_all(&repo, "b change");
+        repo.set_head(&format!("refs/heads/{main_branch}"))
+            .unwrap();
+        let mut checkout = git2::build::CheckoutBuilder::new();
+        checkout.force();
+        repo.checkout_head(Some(&mut checkout)).unwrap();
+
+        let mut engine = Git2Engine::open(dir.path()).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("shared.txt")).unwrap(),
+            "base\n"
+        );
+        assert!(!dir.path().join("b.txt").exists());
+        engine.checkout_branch("b").unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("shared.txt")).unwrap(),
+            "b\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("b.txt")).unwrap(),
+            "b only\n"
+        );
+        engine.checkout_branch(&main_branch).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("shared.txt")).unwrap(),
+            "base\n"
+        );
+        assert!(!dir.path().join("b.txt").exists());
+        write_file(dir.path(), "shared.txt", "dirty\n");
+        let err = engine.checkout_branch("b").unwrap_err();
+        assert!(!err.user_message.is_empty());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("shared.txt")).unwrap(),
+            "dirty\n"
+        );
+        assert_eq!(
+            engine.repo.head().unwrap().shorthand().unwrap(),
+            main_branch
+        );
+    }
+
+    #[test]
+    fn checkout_branch_creates_local_branch_from_remote_tracking() {
+        let fixture = make_remote_and_seed();
+        fixture
+            .repo_b
+            .reference(
+                "refs/remotes/origin/feat",
+                fixture.base,
+                true,
+                "test remote branch",
+            )
+            .unwrap();
+        let mut engine = Git2Engine::open(&fixture.b_dir).unwrap();
+        engine.checkout_branch("origin/feat").unwrap();
+        assert_eq!(
+            engine.repo.head().unwrap().shorthand().unwrap(),
+            "feat"
+        );
+        let branches = engine.branches().unwrap();
+        let local = branches
+            .iter()
+            .find(|branch| !branch.is_remote && branch.name == "feat")
+            .unwrap();
+        assert_eq!(local.upstream.as_deref(), Some("origin/feat"));
+    }
+
+    #[test]
+    fn worker_fetch_reports_op_snapshot_and_meta() {
+        let fixture = make_remote_and_seed();
+        let mut engine_a = Git2Engine::open(&fixture.a_dir).unwrap();
+        write_file(&fixture.a_dir, "remote-new.txt", "new\n");
+        commit_all(&fixture.repo_a, "remote new");
+        assert_eq!(
+            engine_a
+                .push(PushOptions::default(), &mut |_| {})
+                .unwrap(),
+            PushOutcome::Pushed
+        );
+
+        let engine_b = Git2Engine::open(&fixture.b_dir).unwrap();
+        let (handle, rx) = spawn_repo_worker(engine_b);
+        let id = handle.fetch();
+        let mut got_finished = false;
+        let mut got_snapshot = false;
+        let mut got_meta = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !(got_finished && got_snapshot && got_meta) {
+            match rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(RepoEvent::OpFinished {
+                    id: got_id,
+                    op: OpKind::Fetch,
+                    result,
+                }) => {
+                    assert_eq!(got_id, id);
+                    assert_eq!(result, Ok(OpOutcome::Unit));
+                    got_finished = true;
+                }
+                Ok(RepoEvent::Snapshot { .. }) => got_snapshot = true,
+                Ok(RepoEvent::Meta { result, .. }) => {
+                    assert!(result.is_ok());
+                    got_meta = true;
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(got_finished && got_snapshot && got_meta);
+        handle.shutdown();
+    }
+    #[test]
+    fn first_push_handles_branch_with_slash_in_config() {
+        let fixture = make_remote_and_seed();
+        let base = fixture.base;
+        fixture
+            .repo_a
+            .branch(
+                "feat/graph",
+                &fixture.repo_a.find_commit(base).unwrap(),
+                false,
+            )
+            .unwrap();
+        fixture
+            .repo_a
+            .set_head("refs/heads/feat/graph")
+            .unwrap();
+        let mut checkout = git2::build::CheckoutBuilder::new();
+        checkout.force();
+        fixture
+            .repo_a
+            .checkout_head(Some(&mut checkout))
+            .unwrap();
+        write_file(&fixture.a_dir, "slash.txt", "slash\n");
+        commit_all(&fixture.repo_a, "slash branch");
+
+        let mut engine = Git2Engine::open(&fixture.a_dir).unwrap();
+        let outcome = engine.push(PushOptions::default(), &mut |_| {}).unwrap();
+        assert_eq!(outcome, PushOutcome::Pushed);
+        let branches = engine.branches().unwrap();
+        let local = branches
+            .iter()
+            .find(|branch| !branch.is_remote && branch.name == "feat/graph")
+            .unwrap();
+        assert_eq!(local.upstream.as_deref(), Some("origin/feat/graph"));
+        let config = fixture.repo_a.config().unwrap();
+        assert_eq!(
+            config.get_string("branch.feat/graph.remote").unwrap(),
+            "origin"
+        );
+        assert_eq!(
+            config.get_string("branch.feat/graph.merge").unwrap(),
+            "refs/heads/feat/graph"
+        );
     }
 }
