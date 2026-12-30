@@ -1,6 +1,7 @@
 //! 基于 `git2` 的 [`GitEngine`] 实现。
 //!
-//! 当前阶段只实现只读路径，写操作与网络操作会返回
+//! 已实现只读路径以及本地暂存与提交操作；网络、
+//! 合并/变基与分支检出操作仍会返回
 //! [`GitErrorKind::Unsupported`]，留待后续任务补齐。
 
 use std::collections::HashMap;
@@ -11,7 +12,8 @@ use std::process::Command;
 
 use git2::{
     BranchType, Delta, Diff, DiffFindOptions, DiffFlags, DiffFormat, DiffLineType, DiffOptions,
-    ErrorClass, ErrorCode, Oid, Repository, Sort, Status, StatusEntry, StatusOptions, Tree,
+    ErrorClass, ErrorCode, IndexAddOption, Oid, Repository, Sort, Status, StatusEntry,
+    StatusOptions, Tree,
 };
 
 use super::engine::{GitEngine, GitError, GitErrorKind};
@@ -48,6 +50,31 @@ impl Git2Engine {
         } else {
             path.to_path_buf()
         }
+    }
+
+    /// 验证 `path` 位于仓库内，并返回其相对于仓库的路径。
+    fn repo_relative_path(&self, path: &Path) -> Result<PathBuf, GitError> {
+        let relative = if path.is_absolute() {
+            match path.strip_prefix(&self.workdir) {
+                Ok(relative) => relative,
+                Err(_) => return Err(path_not_found(path)),
+            }
+        } else {
+            path
+        };
+
+        let mut normalized = PathBuf::new();
+        for component in relative.components() {
+            match component {
+                std::path::Component::Normal(part) => normalized.push(part),
+                std::path::Component::CurDir => {}
+                _ => return Err(path_not_found(path)),
+            }
+        }
+        if normalized.as_os_str().is_empty() {
+            return Err(path_not_found(path));
+        }
+        Ok(normalized)
     }
 
     fn head_tree(&self) -> Result<Option<Tree<'_>>, GitError> {
@@ -403,24 +430,146 @@ impl GitEngine for Git2Engine {
         }
     }
 
-    fn stage(&mut self, _path: &Path) -> Result<(), GitError> {
-        Err(unsupported("stage"))
+    fn stage(&mut self, path: &Path) -> Result<(), GitError> {
+        let relative = self.repo_relative_path(path)?;
+        let full_path = self.workdir.join(&relative);
+        let mut index = self.repo.index().map_err(git_error)?;
+
+        if full_path.exists() {
+            index
+                .add_path(&relative)
+                .map_err(|err| path_git_error(&relative, err))?;
+        } else if index.get_path(&relative, 0).is_some() {
+            index
+                .remove_path(&relative)
+                .map_err(|err| path_git_error(&relative, err))?;
+        } else {
+            return Err(path_not_found(&full_path));
+        }
+
+        index.write().map_err(git_error)?;
+        Ok(())
     }
 
-    fn unstage(&mut self, _path: &Path) -> Result<(), GitError> {
-        Err(unsupported("unstage"))
+    fn unstage(&mut self, path: &Path) -> Result<(), GitError> {
+        let relative = self.repo_relative_path(path)?;
+        let snapshot = self.snapshot()?;
+        let mut paths = vec![relative.clone()];
+        if let Some(entry) = snapshot.entries.iter().find(|entry| entry.path == relative) {
+            if let Some(change) = &entry.staged {
+                if change.kind == EntryKind::Renamed {
+                    if let Some(old_path) = &change.old_path {
+                        paths.insert(0, old_path.clone());
+                    }
+                }
+            }
+        }
+
+        match self.repo.head() {
+            Ok(head) => {
+                let commit = head.peel_to_commit().map_err(git_error)?;
+                self.repo
+                    .reset_default(Some(commit.as_object()), paths.iter())
+                    .map_err(git_error)?;
+            }
+            Err(err) if matches!(err.code(), ErrorCode::UnbornBranch | ErrorCode::NotFound) => {
+                let mut index = self.repo.index().map_err(git_error)?;
+                if index.get_path(&relative, 0).is_some() {
+                    index
+                        .remove_path(&relative)
+                        .map_err(|err| path_git_error(&relative, err))?;
+                }
+                index.write().map_err(git_error)?;
+            }
+            Err(err) => return Err(git_error(err)),
+        }
+        Ok(())
     }
 
     fn stage_all(&mut self) -> Result<(), GitError> {
-        Err(unsupported("stage_all"))
+        let mut index = self.repo.index().map_err(git_error)?;
+        index
+            .add_all(["*"], IndexAddOption::DEFAULT, None)
+            .map_err(git_error)?;
+        index.update_all(["*"], None).map_err(git_error)?;
+        index.write().map_err(git_error)?;
+        Ok(())
     }
 
     fn unstage_all(&mut self) -> Result<(), GitError> {
-        Err(unsupported("unstage_all"))
+        let head_tree = self.head_tree()?;
+        let mut index = self.repo.index().map_err(git_error)?;
+        match &head_tree {
+            Some(tree) => {
+                index.read_tree(tree).map_err(git_error)?;
+            }
+            None => {
+                index.clear().map_err(git_error)?;
+            }
+        }
+        index.write().map_err(git_error)?;
+        Ok(())
     }
 
-    fn commit(&mut self, _message: &str) -> Result<String, GitError> {
-        Err(unsupported("commit"))
+    fn commit(&mut self, message: &str) -> Result<String, GitError> {
+        if message.trim().is_empty() {
+            return Err(GitError {
+                kind: GitErrorKind::InvalidMessage,
+                user_message: "提交信息不能为空".to_string(),
+            });
+        }
+
+        let mut index = self.repo.index().map_err(git_error)?;
+        if index.has_conflicts() {
+            return Err(GitError {
+                kind: GitErrorKind::Conflict,
+                user_message: "还有冲突未解决，不能提交".to_string(),
+            });
+        }
+
+        let head_tree = self.head_tree()?;
+        let index_tree_oid = index.write_tree().map_err(git_error)?;
+        let nothing_to_commit = match &head_tree {
+            Some(tree) => tree.id() == index_tree_oid,
+            None => index.is_empty(),
+        };
+        if nothing_to_commit {
+            return Err(GitError {
+                kind: GitErrorKind::NothingToCommit,
+                user_message: "没有已暂存的改动".to_string(),
+            });
+        }
+
+        let signature = self.repo.signature().map_err(|err| GitError {
+            kind: GitErrorKind::Other,
+            user_message: format!(
+                "无法获取提交身份：请先配置 git config user.name 和 git config user.email（{}）",
+                err.message()
+            ),
+        })?;
+
+        let tree = self.repo.find_tree(index_tree_oid).map_err(git_error)?;
+        let head_commit = match self.repo.head() {
+            Ok(head) => Some(head.peel_to_commit().map_err(git_error)?),
+            Err(err) if matches!(err.code(), ErrorCode::UnbornBranch | ErrorCode::NotFound) => {
+                None
+            }
+            Err(err) => return Err(git_error(err)),
+        };
+        let parents: Vec<&git2::Commit<'_>> = head_commit.iter().collect();
+        let oid = self
+            .repo
+            .commit(
+                Some("HEAD"),
+                &signature,
+                &signature,
+                message,
+                &tree,
+                &parents,
+            )
+            .map_err(git_error)?;
+        index.write().map_err(git_error)?;
+        Ok(oid.to_string())
     }
 
     fn graph(&mut self, limit: usize) -> Result<Vec<GraphRow>, GitError> {
@@ -864,6 +1013,17 @@ fn git_error(err: git2::Error) -> GitError {
     }
 }
 
+fn path_git_error(path: &Path, err: git2::Error) -> GitError {
+    let mapped = git_error(err);
+    match mapped.kind {
+        GitErrorKind::NotFound | GitErrorKind::Io => mapped,
+        _ => GitError {
+            kind: GitErrorKind::Io,
+            user_message: format!("{}: {}", path.display(), mapped.user_message),
+        },
+    }
+}
+
 fn io_error(path: &Path, err: std::io::Error) -> GitError {
     let kind = if err.kind() == std::io::ErrorKind::NotFound {
         GitErrorKind::NotFound
@@ -1277,8 +1437,10 @@ fn quoted_name(message: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::worker::{spawn_repo_worker, OpKind, OpOutcome, RepoEvent};
     use git2::{IndexAddOption, MergeOptions, Signature};
     use tempfile::TempDir;
+    use std::time::{Duration, Instant};
 
     fn init_repo() -> (TempDir, Repository) {
         let dir = tempfile::tempdir().unwrap();
@@ -1753,5 +1915,395 @@ mod tests {
 
         let capabilities = engine.capabilities();
         assert!(!capabilities.hooks_supported);
+    }
+    #[test]
+    fn stage_untracked_file_and_modification() {
+        let (dir, _repo) = init_repo();
+        write_file(dir.path(), "new.txt", "one\n");
+        let mut engine = Git2Engine::open(dir.path()).unwrap();
+
+        engine.stage(Path::new("new.txt")).unwrap();
+        let snapshot = engine.snapshot().unwrap();
+        let entry = find_entry(&snapshot, "new.txt");
+        assert_eq!(
+            entry.staged,
+            Some(Change {
+                kind: EntryKind::New,
+                old_path: None
+            })
+        );
+        assert!(entry.unstaged.is_none());
+        assert!(!entry.has_both());
+
+        write_file(dir.path(), "new.txt", "one\ntwo\n");
+        let snapshot = engine.snapshot().unwrap();
+        let entry = find_entry(&snapshot, "new.txt");
+        assert_eq!(
+            entry.staged.as_ref().map(|change| &change.kind),
+            Some(&EntryKind::New)
+        );
+        assert_eq!(
+            entry.unstaged.as_ref().map(|change| &change.kind),
+            Some(&EntryKind::Modified)
+        );
+        assert!(entry.has_both());
+
+        let err = engine.stage(Path::new("../outside.txt")).unwrap_err();
+        assert_eq!(err.kind, GitErrorKind::NotFound);
+        let err = engine.stage(Path::new("missing.txt")).unwrap_err();
+        assert_eq!(err.kind, GitErrorKind::NotFound);
+    }
+
+    #[test]
+    fn stage_deleted_file() {
+        let (dir, repo) = init_repo();
+        write_file(dir.path(), "gone.txt", "bye\n");
+        commit_all(&repo, "initial");
+
+        let mut engine = Git2Engine::open(dir.path()).unwrap();
+        fs::remove_file(dir.path().join("gone.txt")).unwrap();
+        engine.stage(Path::new("gone.txt")).unwrap();
+
+        let snapshot = engine.snapshot().unwrap();
+        let entry = find_entry(&snapshot, "gone.txt");
+        assert_eq!(
+            entry.staged.as_ref().map(|change| &change.kind),
+            Some(&EntryKind::Deleted)
+        );
+        assert!(entry.unstaged.is_none());
+    }
+
+    #[test]
+    fn unstage_new_file() {
+        let (dir, repo) = init_repo();
+        write_file(dir.path(), "base.txt", "base\n");
+        commit_all(&repo, "initial");
+
+        let mut engine = Git2Engine::open(dir.path()).unwrap();
+        write_file(dir.path(), "new.txt", "new\n");
+        engine.stage(Path::new("new.txt")).unwrap();
+        let snapshot = engine.snapshot().unwrap();
+        let entry = find_entry(&snapshot, "new.txt");
+        assert_eq!(
+            entry.staged.as_ref().map(|change| &change.kind),
+            Some(&EntryKind::New)
+        );
+
+        engine.unstage(Path::new("new.txt")).unwrap();
+        let snapshot = engine.snapshot().unwrap();
+        let entry = find_entry(&snapshot, "new.txt");
+        assert!(entry.staged.is_none());
+        assert_eq!(
+            entry.unstaged.as_ref().map(|change| &change.kind),
+            Some(&EntryKind::New)
+        );
+
+        // Unborn 仓库：unstage 仅从 index 中移除该条目。
+        let (unborn_dir, _unborn_repo) = init_repo();
+        let mut unborn_engine = Git2Engine::open(unborn_dir.path()).unwrap();
+        write_file(unborn_dir.path(), "new.txt", "new\n");
+        unborn_engine.stage(Path::new("new.txt")).unwrap();
+        unborn_engine.unstage(Path::new("new.txt")).unwrap();
+        let snapshot = unborn_engine.snapshot().unwrap();
+        let entry = find_entry(&snapshot, "new.txt");
+        assert!(entry.staged.is_none());
+        assert_eq!(
+            entry.unstaged.as_ref().map(|change| &change.kind),
+            Some(&EntryKind::New)
+        );
+    }
+
+    #[test]
+    fn unstage_staged_rename_restores_old_path() {
+        let (dir, repo) = init_repo();
+        write_file(dir.path(), "old.txt", "same content\nline2\n");
+        commit_all(&repo, "initial");
+        let old_blob = repo
+            .head()
+            .unwrap()
+            .peel_to_tree()
+            .unwrap()
+            .get_path(Path::new("old.txt"))
+            .unwrap()
+            .id();
+
+        let mut engine = Git2Engine::open(dir.path()).unwrap();
+        fs::rename(dir.path().join("old.txt"), dir.path().join("new.txt")).unwrap();
+        engine.stage(Path::new("old.txt")).unwrap();
+        engine.stage(Path::new("new.txt")).unwrap();
+
+        let snapshot = engine.snapshot().unwrap();
+        let entry = find_entry(&snapshot, "new.txt");
+        let staged = entry.staged.as_ref().expect("expected staged rename");
+        assert_eq!(staged.kind, EntryKind::Renamed);
+        assert_eq!(staged.old_path, Some(PathBuf::from("old.txt")));
+
+        engine.unstage(Path::new("new.txt")).unwrap();
+        let index = engine.repo.index().unwrap();
+        let restored = index
+            .get_path(Path::new("old.txt"), 0)
+            .expect("old path restored in index");
+        assert_eq!(restored.id, old_blob);
+        assert!(index.get_path(Path::new("new.txt"), 0).is_none());
+
+        let snapshot = engine.snapshot().unwrap();
+        assert!(snapshot
+            .entries
+            .iter()
+            .all(|entry| entry.staged.is_none()));
+    }
+
+    #[test]
+    fn stage_all_and_unstage_all_mixed_changes() {
+        let (dir, repo) = init_repo();
+        write_file(dir.path(), "a.txt", "a1\n");
+        write_file(dir.path(), "b.txt", "b1\n");
+        commit_all(&repo, "initial");
+
+        write_file(dir.path(), "a.txt", "a2\n");
+        fs::remove_file(dir.path().join("b.txt")).unwrap();
+        write_file(dir.path(), "c.txt", "c1\n");
+
+        let mut engine = Git2Engine::open(dir.path()).unwrap();
+        engine.stage_all().unwrap();
+        let snapshot = engine.snapshot().unwrap();
+        assert_eq!(snapshot.entries.len(), 3);
+        for entry in &snapshot.entries {
+            assert!(entry.staged.is_some(), "expected staged entry: {entry:?}");
+            assert!(entry.unstaged.is_none(), "expected clean workdir: {entry:?}");
+        }
+        assert_eq!(
+            find_entry(&snapshot, "a.txt")
+                .staged
+                .as_ref()
+                .map(|change| &change.kind),
+            Some(&EntryKind::Modified)
+        );
+        assert_eq!(
+            find_entry(&snapshot, "b.txt")
+                .staged
+                .as_ref()
+                .map(|change| &change.kind),
+            Some(&EntryKind::Deleted)
+        );
+        assert_eq!(
+            find_entry(&snapshot, "c.txt")
+                .staged
+                .as_ref()
+                .map(|change| &change.kind),
+            Some(&EntryKind::New)
+        );
+
+        engine.unstage_all().unwrap();
+        let snapshot = engine.snapshot().unwrap();
+        assert_eq!(snapshot.entries.len(), 3);
+        for entry in &snapshot.entries {
+            assert!(entry.staged.is_none(), "expected no staged entry: {entry:?}");
+        }
+        assert_eq!(
+            find_entry(&snapshot, "a.txt")
+                .unstaged
+                .as_ref()
+                .map(|change| &change.kind),
+            Some(&EntryKind::Modified)
+        );
+        assert_eq!(
+            find_entry(&snapshot, "b.txt")
+                .unstaged
+                .as_ref()
+                .map(|change| &change.kind),
+            Some(&EntryKind::Deleted)
+        );
+        assert_eq!(
+            find_entry(&snapshot, "c.txt")
+                .unstaged
+                .as_ref()
+                .map(|change| &change.kind),
+            Some(&EntryKind::New)
+        );
+    }
+
+    #[test]
+    fn commit_success_updates_head_and_graph() {
+        let (dir, repo) = init_repo();
+        write_file(dir.path(), "a.txt", "one\n");
+        commit_all(&repo, "initial");
+
+        let mut engine = Git2Engine::open(dir.path()).unwrap();
+        write_file(dir.path(), "a.txt", "one\ntwo\n");
+        engine.stage(Path::new("a.txt")).unwrap();
+        let oid = engine.commit("second commit\n\nbody text").unwrap();
+        assert_eq!(oid.len(), 40);
+        assert!(oid.chars().all(|c| c.is_ascii_hexdigit()));
+
+        let snapshot = engine.snapshot().unwrap();
+        match snapshot.head {
+            HeadState::Normal {
+                oid: ref head_oid, ..
+            } => assert_eq!(head_oid, &oid),
+            other => panic!("expected normal head, got {other:?}"),
+        }
+        assert!(snapshot.entries.is_empty());
+
+        let rows = engine.graph(10).unwrap();
+        assert_eq!(rows[0].hash, oid);
+        assert_eq!(rows[0].subject, "second commit");
+
+        let detail = engine.commit_detail(&oid).unwrap();
+        assert_eq!(detail.subject, "second commit");
+        assert!(detail.body.contains("body text"));
+    }
+
+    #[test]
+    fn commit_validation_rejects_empty_message_and_nothing_to_commit() {
+        let (dir, _repo) = init_repo();
+        write_file(dir.path(), "a.txt", "one\n");
+        let mut engine = Git2Engine::open(dir.path()).unwrap();
+
+        let err = engine.commit("   \n").unwrap_err();
+        assert_eq!(err.kind, GitErrorKind::InvalidMessage);
+        assert_eq!(err.user_message, "提交信息不能为空");
+
+        let err = engine.commit("valid message").unwrap_err();
+        assert_eq!(err.kind, GitErrorKind::NothingToCommit);
+        assert_eq!(err.user_message, "没有已暂存的改动");
+
+        let (dir2, repo2) = init_repo();
+        write_file(dir2.path(), "a.txt", "one\n");
+        commit_all(&repo2, "initial");
+        let mut engine2 = Git2Engine::open(dir2.path()).unwrap();
+        let err = engine2.commit("nothing staged").unwrap_err();
+        assert_eq!(err.kind, GitErrorKind::NothingToCommit);
+        assert_eq!(err.user_message, "没有已暂存的改动");
+    }
+
+    #[test]
+    fn commit_rejects_conflicts() {
+        let (dir, repo) = init_repo();
+        write_file(dir.path(), "conflict.txt", "base\n");
+        let base = commit_all(&repo, "base");
+        let main_branch = repo.head().unwrap().shorthand().unwrap().to_string();
+
+        repo.branch("other", &repo.find_commit(base).unwrap(), false)
+            .unwrap();
+        write_file(dir.path(), "conflict.txt", "ours\n");
+        commit_all(&repo, "ours");
+
+        repo.set_head("refs/heads/other").unwrap();
+        let mut checkout = git2::build::CheckoutBuilder::new();
+        checkout.force();
+        repo.checkout_head(Some(&mut checkout)).unwrap();
+        write_file(dir.path(), "conflict.txt", "theirs\n");
+        let theirs = commit_all(&repo, "theirs");
+
+        repo.set_head(&format!("refs/heads/{main_branch}"))
+            .unwrap();
+        let mut checkout = git2::build::CheckoutBuilder::new();
+        checkout.force();
+        repo.checkout_head(Some(&mut checkout)).unwrap();
+        let annotated = repo.find_annotated_commit(theirs).unwrap();
+        let mut merge_options = MergeOptions::new();
+        repo.merge(&[&annotated], Some(&mut merge_options), None)
+            .unwrap();
+
+        let mut engine = Git2Engine::open(dir.path()).unwrap();
+        let err = engine.commit("try to commit").unwrap_err();
+        assert_eq!(err.kind, GitErrorKind::Conflict);
+        assert_eq!(err.user_message, "还有冲突未解决，不能提交");
+    }
+
+    #[test]
+    fn commit_requires_identity() {
+        let (dir, repo) = init_repo();
+        write_file(dir.path(), "a.txt", "one\n");
+        {
+            let mut config = repo.config().unwrap();
+            config.set_str("user.name", "").unwrap();
+            config.set_str("user.email", "").unwrap();
+        }
+
+        let mut engine = Git2Engine::open(dir.path()).unwrap();
+        engine.stage(Path::new("a.txt")).unwrap();
+        let err = engine.commit("needs identity").unwrap_err();
+        assert_eq!(err.kind, GitErrorKind::Other);
+        assert!(err.user_message.contains("git config user.name"));
+        assert!(err.user_message.contains("git config user.email"));
+    }
+
+    #[test]
+    fn unborn_first_commit() {
+        let (dir, _repo) = init_repo();
+        write_file(dir.path(), "first.txt", "first\n");
+        let mut engine = Git2Engine::open(dir.path()).unwrap();
+
+        engine.stage(Path::new("first.txt")).unwrap();
+        let oid = engine.commit("first commit").unwrap();
+        assert_eq!(oid.len(), 40);
+
+        let snapshot = engine.snapshot().unwrap();
+        match snapshot.head {
+            HeadState::Normal {
+                oid: ref head_oid, ..
+            } => assert_eq!(head_oid, &oid),
+            other => panic!("expected normal head, got {other:?}"),
+        }
+        assert!(snapshot.entries.is_empty());
+
+        let rows = engine.graph(10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].hash, oid);
+    }
+
+    #[test]
+    fn worker_end_to_end_stage_and_commit() {
+        let (dir, _repo) = init_repo();
+        write_file(dir.path(), "hello.txt", "hello\n");
+        let engine = Git2Engine::open(dir.path()).unwrap();
+        let (handle, rx) = spawn_repo_worker(engine);
+
+        let stage_id = handle.stage(PathBuf::from("hello.txt"));
+        let commit_id = handle.commit("initial commit".to_string());
+
+        let mut commit_oid: Option<String> = None;
+        let mut final_snapshot: Option<Snapshot> = None;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(RepoEvent::OpFinished { id, op, result }) => match op {
+                    OpKind::Stage => {
+                        assert_eq!(id, stage_id);
+                        assert_eq!(result, Ok(OpOutcome::Unit));
+                    }
+                    OpKind::Commit => {
+                        assert_eq!(id, commit_id);
+                        match result {
+                            Ok(OpOutcome::Commit { oid }) => commit_oid = Some(oid),
+                            other => panic!("unexpected commit result: {other:?}"),
+                        }
+                    }
+                    other => panic!("unexpected op: {other:?}"),
+                },
+                Ok(RepoEvent::Snapshot { snapshot, .. }) => {
+                    if commit_oid.is_some() {
+                        final_snapshot = Some(snapshot);
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+
+        let oid = commit_oid.expect("expected commit oid");
+        assert_eq!(oid.len(), 40);
+        let snapshot = final_snapshot.expect("expected final snapshot");
+        match snapshot.head {
+            HeadState::Normal {
+                oid: ref head_oid, ..
+            } => assert_eq!(head_oid, &oid),
+            other => panic!("expected normal head, got {other:?}"),
+        }
+        assert!(snapshot.entries.is_empty());
+        handle.shutdown();
     }
 }
