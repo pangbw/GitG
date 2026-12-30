@@ -5,8 +5,12 @@
 
 #![allow(dead_code)]
 
+use std::path::Path;
+
 pub mod engine;
 pub mod git2_engine;
+#[cfg(test)]
+pub mod test_support;
 pub mod types;
 pub mod worker;
 
@@ -20,3 +24,9 @@ pub use types::*;
 pub use worker::{
     spawn_repo_worker, EventRx, OpKind, OpOutcome, RepoEvent, RepoHandle,
 };
+
+/// 使用 git2 引擎打开 `path` 并启动其 worker 线程。
+pub fn open_repo_worker(path: &Path) -> Result<(RepoHandle, EventRx), GitError> {
+    let engine = Git2Engine::open(path)?;
+    Ok(spawn_repo_worker(engine))
+}

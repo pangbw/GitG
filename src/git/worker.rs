@@ -22,6 +22,8 @@ use super::types::{
 /// 写操作只有在此延迟之后才会以 `Job` 形式通知。
 const JOB_DELAY: Duration = Duration::from_millis(150);
 
+type EventNotifier = Arc<dyn Fn() + Send + Sync>;
+
 /// 从 worker 发送回 UI 的事件。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RepoEvent {
@@ -192,6 +194,7 @@ pub struct RepoHandle {
     gens: GenCounters,
     next_op_id: Arc<AtomicU64>,
     closed: Arc<AtomicBool>,
+    notifier: Arc<Mutex<Option<EventNotifier>>>,
 }
 
 impl RepoHandle {
@@ -210,6 +213,15 @@ impl RepoHandle {
     /// worker 停止接收命令后返回 true。
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
+    }
+
+    /// 注册一个在每次发送事件后运行的回调，用于唤醒空闲的 UI。
+    pub fn set_event_notifier(&self, notify: impl Fn() + Send + Sync + 'static) {
+        let mut guard = match self.notifier.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = Some(Arc::new(notify));
     }
 
     pub fn snapshot(&self) -> u64 {
@@ -399,11 +411,12 @@ struct WorkerCtx {
     tx: Sender<RepoEvent>,
     gens: GenCounters,
     event_closed: Arc<AtomicBool>,
+    notifier: Arc<Mutex<Option<EventNotifier>>>,
 }
 
 impl WorkerCtx {
     fn emit(&self, event: RepoEvent) {
-        send_event(&self.tx, &self.event_closed, event);
+        send_event(&self.tx, &self.event_closed, &self.notifier, event);
     }
 }
 
@@ -428,6 +441,7 @@ impl Default for JobShared {
 struct JobHandle {
     tx: Sender<RepoEvent>,
     event_closed: Arc<AtomicBool>,
+    notifier: Arc<Mutex<Option<EventNotifier>>>,
     id: u64,
     label: String,
     shared: Arc<Mutex<JobShared>>,
@@ -440,6 +454,7 @@ impl JobHandle {
         let handle = JobHandle {
             tx: ctx.tx.clone(),
             event_closed: Arc::clone(&ctx.event_closed),
+            notifier: Arc::clone(&ctx.notifier),
             id,
             label: label.clone(),
             shared: Arc::clone(&shared),
@@ -447,6 +462,7 @@ impl JobHandle {
 
         let tx = ctx.tx.clone();
         let event_closed = Arc::clone(&ctx.event_closed);
+        let notifier = Arc::clone(&ctx.notifier);
         let shared_for_thread = Arc::clone(&shared);
         let label_for_thread = label.clone();
         let spawned = thread::Builder::new()
@@ -461,6 +477,7 @@ impl JobHandle {
                 send_event(
                     &tx,
                     &event_closed,
+                    &notifier,
                     RepoEvent::Job(Job {
                         id,
                         label: label_for_thread.clone(),
@@ -476,8 +493,13 @@ impl JobHandle {
                             total: sync.total,
                         },
                     };
-                    send_event(&tx, &event_closed, RepoEvent::Job(progress_job));
-                    send_event(&tx, &event_closed, RepoEvent::SyncProgress(sync));
+                    send_event(&tx, &event_closed, &notifier, RepoEvent::Job(progress_job));
+                    send_event(
+                        &tx,
+                        &event_closed,
+                        &notifier,
+                        RepoEvent::SyncProgress(sync),
+                    );
                 }
             });
 
@@ -488,6 +510,7 @@ impl JobHandle {
                 send_event(
                     &ctx.tx,
                     &ctx.event_closed,
+                    &ctx.notifier,
                     RepoEvent::Job(Job {
                         id,
                         label,
@@ -513,6 +536,7 @@ impl JobHandle {
             send_event(
                 &self.tx,
                 &self.event_closed,
+                &self.notifier,
                 RepoEvent::Job(Job {
                     id: self.id,
                     label: self.label.clone(),
@@ -522,6 +546,7 @@ impl JobHandle {
             send_event(
                 &self.tx,
                 &self.event_closed,
+                &self.notifier,
                 RepoEvent::SyncProgress(progress),
             );
         } else {
@@ -540,6 +565,7 @@ impl JobHandle {
             send_event(
                 &self.tx,
                 &self.event_closed,
+                &self.notifier,
                 RepoEvent::Job(Job {
                     id: self.id,
                     label: self.label.clone(),
@@ -563,8 +589,21 @@ fn lock_shared(shared: &Mutex<JobShared>) -> MutexGuard<'_, JobShared> {
     }
 }
 
-fn send_event(tx: &Sender<RepoEvent>, event_closed: &AtomicBool, event: RepoEvent) {
-    if tx.send(event).is_err() {
+fn send_event(
+    tx: &Sender<RepoEvent>,
+    event_closed: &AtomicBool,
+    notifier: &Mutex<Option<EventNotifier>>,
+    event: RepoEvent,
+) {
+    if tx.send(event).is_ok() {
+        let callback = match notifier.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        if let Some(callback) = callback {
+            callback();
+        }
+    } else {
         event_closed.store(true, Ordering::SeqCst);
     }
 }
@@ -881,12 +920,14 @@ pub fn spawn_repo_worker<E: GitEngine + Send + 'static>(engine: E) -> (RepoHandl
     let gens = GenCounters::new();
     let closed = Arc::new(AtomicBool::new(false));
     let event_closed = Arc::new(AtomicBool::new(false));
+    let notifier: Arc<Mutex<Option<EventNotifier>>> = Arc::new(Mutex::new(None));
 
     let handle = RepoHandle {
         tx: cmd_tx,
         gens: gens.clone(),
         next_op_id: Arc::new(AtomicU64::new(0)),
         closed: Arc::clone(&closed),
+        notifier: Arc::clone(&notifier),
     };
     let rx = EventRx {
         rx: event_rx,
@@ -897,6 +938,7 @@ pub fn spawn_repo_worker<E: GitEngine + Send + 'static>(engine: E) -> (RepoHandl
     let thread_gens = gens;
     let thread_closed = Arc::clone(&closed);
     let thread_event_closed = Arc::clone(&event_closed);
+    let thread_notifier = notifier;
     let spawned = thread::Builder::new()
         .name("gitg-worker".to_string())
         .spawn(move || {
@@ -912,6 +954,7 @@ pub fn spawn_repo_worker<E: GitEngine + Send + 'static>(engine: E) -> (RepoHandl
                 tx: event_tx,
                 gens: thread_gens,
                 event_closed: thread_event_closed,
+                notifier: thread_notifier,
             };
             let mut engine = engine;
             let mut next_job_id: u64 = 1;
@@ -1378,6 +1421,21 @@ mod tests {
         drop(handle);
         assert!(wait_until(|| rx.is_disconnected()));
         assert!(rx.is_disconnected());
+    }
+
+    #[test]
+    fn event_notifier_runs_when_worker_sends_events() {
+        let (handle, rx) = spawn_repo_worker(FakeEngine::default());
+        let count = Arc::new(AtomicUsize::new(0));
+        let count_clone = Arc::clone(&count);
+        handle.set_event_notifier(move || {
+            count_clone.fetch_add(1, Ordering::SeqCst);
+        });
+
+        handle.snapshot();
+        let _ = recv_event(&rx);
+        assert!(count.load(Ordering::SeqCst) >= 1);
+        handle.shutdown();
     }
 
     #[test]
