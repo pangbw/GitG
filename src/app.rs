@@ -5,7 +5,7 @@ use cpui::{App, Key, Shortcut, Ui};
 
 use crate::git::types::{
     CommitDetail, DiffArea, EntryKind, FileDiff, GraphRow, HeadState, Job, JobState, PullStrategy,
-    PushOptions, PushOutcome, RepoMeta, RepoOpState, Snapshot, SyncOp, SyncProgress,
+    PushOptions, PushOutcome, RefKind, RepoMeta, RepoOpState, Snapshot, SyncOp, SyncProgress,
 };
 use crate::git::worker::{EventRx, OpKind, OpOutcome, RepoEvent, RepoHandle};
 
@@ -224,6 +224,46 @@ impl RepoSession {
         self.sync_progress = None;
         self.index_indicator.percent = None;
         self.handle.abort_op();
+    }
+
+    pub fn start_checkout(&mut self, branch: &str) {
+        self.syncing = true;
+        self.syncing_op = None;
+        self.sync_progress = None;
+        self.index_indicator.percent = None;
+        self.handle.checkout_branch(branch.to_string());
+    }
+
+    pub fn start_merge(&mut self, branch: &str) {
+        self.syncing = true;
+        self.syncing_op = None;
+        self.sync_progress = None;
+        self.index_indicator.percent = None;
+        self.handle.merge(branch.to_string());
+    }
+
+    pub fn start_rebase(&mut self, onto: &str) {
+        self.syncing = true;
+        self.syncing_op = None;
+        self.sync_progress = None;
+        self.index_indicator.percent = None;
+        self.handle.rebase(onto.to_string());
+    }
+
+    pub fn start_pull_branch(&mut self, branch: &str) {
+        self.syncing = true;
+        self.syncing_op = Some(SyncOp::Pull);
+        self.sync_progress = None;
+        self.index_indicator.percent = None;
+        self.handle.pull_branch(branch.to_string());
+    }
+
+    pub fn start_push_branch(&mut self, branch: &str, force_with_lease: bool) {
+        self.syncing = true;
+        self.syncing_op = Some(SyncOp::Push);
+        self.sync_progress = None;
+        self.index_indicator.percent = None;
+        self.handle.push_branch(branch.to_string(), force_with_lease);
     }
 }
 
@@ -571,6 +611,149 @@ impl Row {
     }
 }
 
+/// 由可点击 ref 徽标打开的浮动菜单。
+#[derive(Debug, Clone, PartialEq)]
+pub struct BadgeMenuState {
+    pub ref_name: String,
+    pub kind: RefKind,
+    pub anchor_x: f32,
+    pub anchor_y: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BadgeMenuAction {
+    Checkout,
+    Pull,
+    Push,
+    Merge,
+    Rebase,
+    Fetch,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BadgeMenuItem {
+    pub label: String,
+    pub hint: String,
+    pub action: BadgeMenuAction,
+    pub separator_before: bool,
+}
+
+/// 用于 ref 徽标点击的纯菜单模型。
+pub fn build_badge_menu(
+    ref_name: &str,
+    kind: RefKind,
+    current_branch: Option<&str>,
+    meta: Option<&RepoMeta>,
+) -> Vec<BadgeMenuItem> {
+    let current = current_branch.unwrap_or("HEAD");
+    match kind {
+        RefKind::LocalBranch => {
+            let branch_info = meta.and_then(|meta| {
+                meta.branches
+                    .iter()
+                    .find(|branch| !branch.is_remote && branch.name == ref_name)
+            });
+            let has_upstream = branch_info.is_some_and(|info| info.upstream.is_some());
+            let pull_hint = if has_upstream {
+                format!(
+                    "仅快进 · ↓{}",
+                    branch_info.and_then(|info| info.behind).unwrap_or(0)
+                )
+            } else {
+                "无上游".to_string()
+            };
+            let push_hint = if has_upstream {
+                format!(
+                    "↑{}",
+                    branch_info.and_then(|info| info.ahead).unwrap_or(0)
+                )
+            } else {
+                "首次设上游".to_string()
+            };
+            let is_current = current_branch == Some(ref_name);
+            let mut items = Vec::new();
+            if !is_current {
+                items.push(BadgeMenuItem {
+                    label: format!("检出 {ref_name}"),
+                    hint: String::new(),
+                    action: BadgeMenuAction::Checkout,
+                    separator_before: false,
+                });
+            }
+            items.push(BadgeMenuItem {
+                label: format!("拉取 {ref_name}"),
+                hint: pull_hint,
+                action: BadgeMenuAction::Pull,
+                separator_before: false,
+            });
+            items.push(BadgeMenuItem {
+                label: format!("推送 {ref_name}"),
+                hint: push_hint,
+                action: BadgeMenuAction::Push,
+                separator_before: false,
+            });
+            if !is_current {
+                items.push(BadgeMenuItem {
+                    label: format!("合并 {ref_name} 到 {current}"),
+                    hint: String::new(),
+                    action: BadgeMenuAction::Merge,
+                    separator_before: true,
+                });
+                items.push(BadgeMenuItem {
+                    label: format!("把 {current} 变基到 {ref_name}"),
+                    hint: String::new(),
+                    action: BadgeMenuAction::Rebase,
+                    separator_before: false,
+                });
+            }
+            items
+        }
+        RefKind::Remote => {
+            let remote = ref_name
+                .split_once('/')
+                .map(|(remote, _)| remote)
+                .unwrap_or(ref_name);
+            vec![
+                BadgeMenuItem {
+                    label: format!("抓取 {remote}"),
+                    hint: String::new(),
+                    action: BadgeMenuAction::Fetch,
+                    separator_before: false,
+                },
+                BadgeMenuItem {
+                    label: format!("合并 {ref_name} 到 {current}"),
+                    hint: String::new(),
+                    action: BadgeMenuAction::Merge,
+                    separator_before: false,
+                },
+                BadgeMenuItem {
+                    label: format!("把 {current} 变基到 {ref_name}"),
+                    hint: String::new(),
+                    action: BadgeMenuAction::Rebase,
+                    separator_before: false,
+                },
+            ]
+        }
+        RefKind::Head | RefKind::Tag => Vec::new(),
+    }
+}
+
+/// 在活动会话上执行徽标菜单操作。
+pub fn execute_badge_action(
+    session: &mut RepoSession,
+    action: BadgeMenuAction,
+    ref_name: &str,
+) {
+    match action {
+        BadgeMenuAction::Checkout => session.start_checkout(ref_name),
+        BadgeMenuAction::Pull => session.start_pull_branch(ref_name),
+        BadgeMenuAction::Push => session.start_push_branch(ref_name, false),
+        BadgeMenuAction::Merge => session.start_merge(ref_name),
+        BadgeMenuAction::Rebase => session.start_rebase(ref_name),
+        BadgeMenuAction::Fetch => session.start_fetch(),
+    }
+}
+
 pub struct ViewState {
     pub selected: Option<RowKey>,
     pub focus: Option<RowKey>,
@@ -589,6 +772,7 @@ pub struct ViewState {
     pub pull_menu_open: bool,
     pub pull_strategy: PullStrategy,
     pub modal: Option<Modal>,
+    pub badge_menu: Option<BadgeMenuState>,
 }
 
 impl Default for ViewState {
@@ -609,6 +793,7 @@ impl Default for ViewState {
             pull_menu_open: false,
             pull_strategy: PullStrategy::Merge,
             modal: None,
+            badge_menu: None,
         }
     }
 }
@@ -708,6 +893,7 @@ impl GitGApp {
         self.repos.push(session);
         let index = self.repos.len() - 1;
         self.active = index;
+        self.view.badge_menu = None;
         Ok(index)
     }
 
@@ -717,6 +903,7 @@ impl GitGApp {
             return;
         }
         self.active = index;
+        self.view.badge_menu = None;
         let Some(session) = self.repos.get_mut(index) else {
             return;
         };
@@ -852,6 +1039,9 @@ impl GitGApp {
                             }
                         }
                         if head_changed {
+                            if is_active {
+                                view.badge_menu = None;
+                            }
                             session.graph_loading = true;
                             session.handle.graph(GRAPH_LIMIT, 0);
                             session.request_meta();
@@ -1010,7 +1200,10 @@ impl GitGApp {
                                     )));
                                 }
                             }
-                            (OpKind::Push, Ok(OpOutcome::Push(outcome))) => {
+                            (
+                                OpKind::Push | OpKind::PushBranch,
+                                Ok(OpOutcome::Push(outcome)),
+                            ) => {
                                 match outcome {
                                     PushOutcome::Pushed | PushOutcome::UpToDate => {
                                         session.push_rejected = None;
@@ -1026,7 +1219,10 @@ impl GitGApp {
                                     }
                                 }
                             }
-                            (OpKind::Fetch | OpKind::Pull, Ok(_outcome)) => {
+                            (
+                                OpKind::Fetch | OpKind::Pull | OpKind::PullBranch,
+                                Ok(_outcome),
+                            ) => {
                                 session.push_rejected = None;
                             }
                             (op, Ok(_outcome)) => {
@@ -1145,6 +1341,10 @@ impl GitGApp {
                 self.confirm_modal();
                 ui.close_dialog(MODAL_DIALOG_KEY);
             }
+            return;
+        }
+        if self.view.badge_menu.is_some() && ui.take_key(Key::Escape) {
+            self.view.badge_menu = None;
             return;
         }
         if ui.take_key(Key::Escape) {
@@ -1736,6 +1936,7 @@ mod tests {
             pull_menu_open: false,
             pull_strategy: PullStrategy::Merge,
             modal: None,
+            badge_menu: None,
         };
         repair_view_rows(&mut view, &rows);
         assert!(view.selected.is_none());
@@ -3047,6 +3248,225 @@ mod tests {
             ctx.frame(&mut target, &mut app);
         }
         assert!(app.view.modal.is_some());
+
+        for session in &app.repos {
+            session.handle.shutdown();
+        }
+    }
+
+    #[test]
+    fn build_badge_menu_covers_local_current_non_current_remote_and_non_clickable() {
+        let meta = test_meta(
+            RepoOpState::None,
+            Vec::new(),
+            vec![
+                BranchInfo {
+                    ahead: Some(2),
+                    behind: Some(3),
+                    ..test_branch("main", true, Some("origin/main"))
+                },
+                BranchInfo {
+                    ahead: Some(1),
+                    behind: Some(4),
+                    ..test_branch("feat/graph", false, Some("origin/feat/graph"))
+                },
+                test_branch("noup", false, None),
+            ],
+        );
+
+        let current = build_badge_menu("main", RefKind::LocalBranch, Some("main"), Some(&meta));
+        let labels: Vec<&str> = current.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(labels, vec!["拉取 main", "推送 main"]);
+        assert_eq!(current[0].hint, "仅快进 · ↓3");
+        assert_eq!(current[1].hint, "↑2");
+        assert_eq!(current[0].action, BadgeMenuAction::Pull);
+        assert_eq!(current[1].action, BadgeMenuAction::Push);
+
+        let other = build_badge_menu(
+            "feat/graph",
+            RefKind::LocalBranch,
+            Some("main"),
+            Some(&meta),
+        );
+        let labels: Vec<&str> = other.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "检出 feat/graph",
+                "拉取 feat/graph",
+                "推送 feat/graph",
+                "合并 feat/graph 到 main",
+                "把 main 变基到 feat/graph",
+            ]
+        );
+        assert_eq!(other[1].hint, "仅快进 · ↓4");
+        assert_eq!(other[2].hint, "↑1");
+        assert!(other[3].separator_before);
+        assert!(!other[4].separator_before);
+        assert_eq!(other[0].action, BadgeMenuAction::Checkout);
+        assert_eq!(other[3].action, BadgeMenuAction::Merge);
+        assert_eq!(other[4].action, BadgeMenuAction::Rebase);
+
+        let no_upstream =
+            build_badge_menu("noup", RefKind::LocalBranch, Some("main"), Some(&meta));
+        let noup_pull = no_upstream
+            .iter()
+            .find(|item| item.action == BadgeMenuAction::Pull)
+            .unwrap();
+        let noup_push = no_upstream
+            .iter()
+            .find(|item| item.action == BadgeMenuAction::Push)
+            .unwrap();
+        assert_eq!(noup_pull.hint, "无上游");
+        assert_eq!(noup_push.hint, "首次设上游");
+
+        let remote =
+            build_badge_menu("origin/main", RefKind::Remote, Some("main"), Some(&meta));
+        let labels: Vec<&str> = remote.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "抓取 origin",
+                "合并 origin/main 到 main",
+                "把 main 变基到 origin/main",
+            ]
+        );
+        assert_eq!(remote[0].action, BadgeMenuAction::Fetch);
+        assert!(remote.iter().all(|item| item.hint.is_empty()));
+
+        assert!(
+            build_badge_menu("#v1", RefKind::Tag, Some("main"), Some(&meta)).is_empty()
+        );
+        assert!(
+            build_badge_menu("HEAD", RefKind::Head, Some("main"), Some(&meta)).is_empty()
+        );
+    }
+
+    #[test]
+    fn badge_menu_closes_on_escape_outside_click_and_scroll() {
+        let dir = crate::git::test_support::repo_with_merge_graph();
+        let mut app = GitGApp::default();
+        app.open_repo(dir.path()).unwrap();
+        let mut target = test_target();
+        let mut ctx = Context::new(Theme::dark());
+        wait_for_graph(&mut ctx, &mut target, &mut app, |session| {
+            session.snapshot.is_some() && session.graph.len() == 3
+        });
+        let open_menu = || {
+            Some(BadgeMenuState {
+                ref_name: "main".to_string(),
+                kind: RefKind::LocalBranch,
+                anchor_x: 350.0,
+                anchor_y: 140.0,
+            })
+        };
+
+        app.view.badge_menu = open_menu();
+        ctx.input.push_key(Key::Escape);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.view.badge_menu.is_none());
+
+        app.view.badge_menu = open_menu();
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pointer = Some((10.0, 10.0));
+        ctx.input.pressed = true;
+        ctx.frame(&mut target, &mut app);
+        assert!(app.view.badge_menu.is_none());
+
+        app.view.badge_menu = open_menu();
+        ctx.frame(&mut target, &mut app);
+        ctx.input.scroll = -24.0;
+        ctx.frame(&mut target, &mut app);
+        assert!(app.view.badge_menu.is_none());
+
+        for session in &app.repos {
+            session.handle.shutdown();
+        }
+    }
+
+    #[test]
+    fn switching_repo_clears_badge_menu() {
+        let first = crate::git::test_support::repo_with_merge_graph();
+        let second = crate::git::test_support::repo_with_changes();
+        let mut app = GitGApp::default();
+        app.open_repo(first.path()).unwrap();
+        app.view.badge_menu = Some(BadgeMenuState {
+            ref_name: "main".to_string(),
+            kind: RefKind::LocalBranch,
+            anchor_x: 350.0,
+            anchor_y: 140.0,
+        });
+        app.open_repo(second.path()).unwrap();
+        assert_eq!(app.active, 1);
+        assert!(app.view.badge_menu.is_none());
+
+        app.view.badge_menu = Some(BadgeMenuState {
+            ref_name: "main".to_string(),
+            kind: RefKind::LocalBranch,
+            anchor_x: 350.0,
+            anchor_y: 140.0,
+        });
+        app.activate_repo(0);
+        assert_eq!(app.active, 0);
+        assert!(app.view.badge_menu.is_none());
+
+        for session in &app.repos {
+            session.handle.shutdown();
+        }
+    }
+
+    #[test]
+    fn offscreen_badge_menu_renders_and_badge_click_opens_menu() {
+        let dir = crate::git::test_support::repo_with_merge_graph();
+        let mut app = GitGApp::default();
+        app.open_repo(dir.path()).unwrap();
+        let mut target = test_target();
+        let mut ctx = Context::new(Theme::dark());
+        wait_for_graph(&mut ctx, &mut target, &mut app, |session| {
+            session.snapshot.is_some() && session.graph.len() == 3
+        });
+        let head_hash = app.current().unwrap().graph[0].hash.clone();
+        let head_branch = match app
+            .current()
+            .and_then(|session| session.snapshot.as_ref())
+            .map(|snapshot| &snapshot.head)
+        {
+            Some(HeadState::Normal { branch, .. }) => branch.clone(),
+            other => panic!("expected normal head, got {other:?}"),
+        };
+        assert_eq!(app.view.selected_commit.as_deref(), Some(head_hash.as_str()));
+
+        app.view.badge_menu = Some(BadgeMenuState {
+            ref_name: head_branch.clone(),
+            kind: RefKind::LocalBranch,
+            anchor_x: 360.0,
+            anchor_y: 134.0,
+        });
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.view.badge_menu.is_some());
+        app.view.badge_menu = None;
+
+        let y = 65.0 + 34.0 + 1.0 + 33.0 + 15.0;
+        let mut opened = false;
+        for x in [380.0, 390.0, 400.0, 410.0, 420.0] {
+            app.view.badge_menu = None;
+            ctx.input.pointer = Some((x, y));
+            ctx.input.pressed = true;
+            ctx.frame(&mut target, &mut app);
+            ctx.input.pointer = Some((x, y));
+            ctx.input.released = true;
+            ctx.frame(&mut target, &mut app);
+            if app.view.badge_menu.is_some() {
+                opened = true;
+                break;
+            }
+        }
+        assert!(opened, "clicking the local branch badge should open the menu");
+        let state = app.view.badge_menu.clone().expect("badge menu state");
+        assert_eq!(state.ref_name, head_branch);
+        assert_eq!(state.kind, RefKind::LocalBranch);
+        assert_eq!(app.view.selected_commit.as_deref(), Some(head_hash.as_str()));
 
         for session in &app.repos {
             session.handle.shutdown();

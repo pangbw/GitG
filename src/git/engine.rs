@@ -73,6 +73,21 @@ pub trait GitEngine: Sized {
         opts: PushOptions,
         progress: &mut dyn FnMut(SyncProgress),
     ) -> Result<PushOutcome, GitError>;
+    /// 获取本地分支的 upstream 并仅快进其 ref，不触及
+    /// 工作区或 HEAD。
+    fn fast_forward_branch(
+        &mut self,
+        branch: &str,
+        progress: &mut dyn FnMut(SyncProgress),
+    ) -> Result<(), GitError>;
+    /// 将本地分支推送到其 upstream 远程（未配置时为 `origin`），并在
+    /// 成功时记录 upstream。
+    fn push_branch(
+        &mut self,
+        branch: &str,
+        force_with_lease: bool,
+        progress: &mut dyn FnMut(SyncProgress),
+    ) -> Result<PushOutcome, GitError>;
     fn merge(&mut self, branch: &str) -> Result<(), GitError>;
     fn rebase(&mut self, onto: &str) -> Result<(), GitError>;
     fn continue_op(&mut self) -> Result<(), GitError>;

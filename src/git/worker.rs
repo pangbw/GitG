@@ -81,6 +81,8 @@ pub enum OpKind {
     Fetch,
     Pull,
     Push,
+    PullBranch,
+    PushBranch,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,6 +164,15 @@ enum Cmd {
     Push {
         id: u64,
         opts: PushOptions,
+    },
+    PullBranch {
+        id: u64,
+        branch: String,
+    },
+    PushBranch {
+        id: u64,
+        branch: String,
+        force_with_lease: bool,
     },
     Shutdown,
 }
@@ -349,6 +360,22 @@ impl RepoHandle {
     pub fn push(&self, opts: PushOptions) -> u64 {
         let id = self.next_op();
         self.send(Cmd::Push { id, opts });
+        id
+    }
+
+    pub fn pull_branch(&self, branch: String) -> u64 {
+        let id = self.next_op();
+        self.send(Cmd::PullBranch { id, branch });
+        id
+    }
+
+    pub fn push_branch(&self, branch: String, force_with_lease: bool) -> u64 {
+        let id = self.next_op();
+        self.send(Cmd::PushBranch {
+            id,
+            branch,
+            force_with_lease,
+        });
         id
     }
 
@@ -969,6 +996,36 @@ fn process_command<E: GitEngine>(
                 Ok(OpOutcome::Push(outcome))
             },
         ),
+        Cmd::PullBranch { id, branch } => handle_write(
+            engine,
+            ctx,
+            next_job_id,
+            id,
+            OpKind::PullBranch,
+            "拉取分支",
+            |engine, job| {
+                let mut progress = |p: SyncProgress| job.progress(p);
+                engine.fast_forward_branch(&branch, &mut progress)?;
+                Ok(OpOutcome::Unit)
+            },
+        ),
+        Cmd::PushBranch {
+            id,
+            branch,
+            force_with_lease,
+        } => handle_write(
+            engine,
+            ctx,
+            next_job_id,
+            id,
+            OpKind::PushBranch,
+            "推送分支",
+            |engine, job| {
+                let mut progress = |p: SyncProgress| job.progress(p);
+                let outcome = engine.push_branch(&branch, force_with_lease, &mut progress)?;
+                Ok(OpOutcome::Push(outcome))
+            },
+        ),
         Cmd::Shutdown => {}
     }
 }
@@ -1225,6 +1282,25 @@ mod tests {
             Ok(PushOutcome::Pushed)
         }
 
+        fn fast_forward_branch(
+            &mut self,
+            _branch: &str,
+            _progress: &mut dyn FnMut(SyncProgress),
+        ) -> Result<(), GitError> {
+            self.sleep(self.write_delay);
+            Ok(())
+        }
+
+        fn push_branch(
+            &mut self,
+            _branch: &str,
+            _force_with_lease: bool,
+            _progress: &mut dyn FnMut(SyncProgress),
+        ) -> Result<PushOutcome, GitError> {
+            self.sleep(self.write_delay);
+            Ok(PushOutcome::Pushed)
+        }
+
         fn merge(&mut self, _branch: &str) -> Result<(), GitError> {
             self.sleep(self.write_delay);
             Ok(())
@@ -1447,6 +1523,46 @@ mod tests {
             RepoEvent::OpFinished { id: 1, op: OpKind::Fetch, result: Ok(OpOutcome::Unit) }
         ));
         assert!(matches!(&events[5], RepoEvent::Snapshot { .. }));
+        handle.shutdown();
+    }
+
+    #[test]
+    fn pull_and_push_branch_emit_expected_ops_and_refreshes() {
+        let (handle, rx) = spawn_repo_worker(FakeEngine::default());
+        let pull_id = handle.pull_branch("main".into());
+        match recv_event(&rx) {
+            RepoEvent::OpFinished { id, op, result } => {
+                assert_eq!(id, pull_id);
+                assert_eq!(op, OpKind::PullBranch);
+                assert_eq!(result, Ok(OpOutcome::Unit));
+            }
+            other => panic!("expected PullBranch OpFinished, got {other:?}"),
+        }
+        let mut saw_snapshot = false;
+        let mut saw_meta = false;
+        for _ in 0..2 {
+            match recv_event(&rx) {
+                RepoEvent::Snapshot { .. } => saw_snapshot = true,
+                RepoEvent::Meta { result, .. } => {
+                    assert!(result.is_ok());
+                    saw_meta = true;
+                }
+                other => panic!("unexpected refresh event: {other:?}"),
+            }
+        }
+        assert!(saw_snapshot && saw_meta);
+
+        let push_id = handle.push_branch("main".into(), false);
+        match recv_event(&rx) {
+            RepoEvent::OpFinished { id, op, result } => {
+                assert_eq!(id, push_id);
+                assert_eq!(op, OpKind::PushBranch);
+                assert_eq!(result, Ok(OpOutcome::Push(PushOutcome::Pushed)));
+            }
+            other => panic!("expected PushBranch OpFinished, got {other:?}"),
+        }
+        let _ = recv_event(&rx);
+        let _ = recv_event(&rx);
         handle.shutdown();
     }
 

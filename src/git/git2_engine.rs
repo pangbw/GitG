@@ -768,6 +768,94 @@ impl Git2Engine {
         })
     }
 
+    fn fast_forward_branch_impl(
+        &self,
+        branch: &str,
+        progress: &mut dyn FnMut(SyncProgress),
+    ) -> Result<(), GitError> {
+        let no_branch = || GitError {
+            kind: GitErrorKind::NotFound,
+            user_message: format!("找不到本地分支：{branch}"),
+        };
+        let no_upstream = || GitError {
+            kind: GitErrorKind::NotFound,
+            user_message: format!("分支 {branch} 没有上游，请先推送并设置上游"),
+        };
+        let (upstream_ref, remote_name) = {
+            let local = self
+                .repo
+                .find_branch(branch, BranchType::Local)
+                .map_err(|_| no_branch())?;
+            let upstream = local.upstream().map_err(|_| no_upstream())?;
+            let upstream_name = upstream
+                .name()
+                .map_err(git_error)?
+                .ok_or_else(no_upstream)?
+                .to_string();
+            let upstream_ref = upstream
+                .get()
+                .name()
+                .map(str::to_string)
+                .ok_or_else(no_upstream)?;
+            let configured = self
+                .repo
+                .config()
+                .ok()
+                .and_then(|config| config.get_string(&format!("branch.{branch}.remote")).ok())
+                .filter(|name| !name.is_empty());
+            let remote_name = configured
+                .or_else(|| {
+                    upstream_name
+                        .split_once('/')
+                        .map(|(remote, _)| remote.to_string())
+                })
+                .unwrap_or_else(|| "origin".to_string());
+            (upstream_ref, remote_name)
+        };
+
+        self.fetch_remote(Some(&remote_name), SyncOp::Fetch, progress)?;
+
+        let local_oid = self
+            .repo
+            .find_branch(branch, BranchType::Local)
+            .map_err(|_| no_branch())?
+            .get()
+            .target()
+            .ok_or_else(|| GitError {
+                kind: GitErrorKind::NotFound,
+                user_message: format!("分支 {branch} 没有可更新的提交"),
+            })?;
+        let upstream_oid = self
+            .repo
+            .find_reference(&upstream_ref)
+            .ok()
+            .and_then(|reference| reference.target())
+            .ok_or_else(|| GitError {
+                kind: GitErrorKind::NotFound,
+                user_message: format!("找不到上游引用：{upstream_ref}"),
+            })?;
+        let (ahead, behind) = self
+            .repo
+            .graph_ahead_behind(local_oid, upstream_oid)
+            .map_err(git_error)?;
+        if behind == 0 {
+            return Ok(());
+        }
+        if ahead > 0 {
+            return Err(GitError {
+                kind: GitErrorKind::NonFastForward,
+                user_message: format!(
+                    "分支 {branch} 已分叉，无法仅快进更新，请先在本分支合并或变基上游"
+                ),
+            });
+        }
+        let refname = format!("refs/heads/{branch}");
+        self.repo
+            .reference(&refname, upstream_oid, true, "pull-branch: fast-forward")
+            .map_err(git_error)?;
+        Ok(())
+    }
+
     fn push_impl(
         &self,
         opts: PushOptions,
@@ -777,12 +865,21 @@ impl Git2Engine {
             kind: GitErrorKind::Other,
             user_message: "detached HEAD 不能推送，请先切换到本地分支".to_string(),
         })?;
+        self.push_branch_impl(&branch, opts, progress)
+    }
+
+    fn push_branch_impl(
+        &self,
+        branch: &str,
+        opts: PushOptions,
+        progress: &mut dyn FnMut(SyncProgress),
+    ) -> Result<PushOutcome, GitError> {
         let local_branch = self
             .repo
-            .find_branch(&branch, BranchType::Local)
+            .find_branch(branch, BranchType::Local)
             .map_err(|_| GitError {
                 kind: GitErrorKind::NotFound,
-                user_message: format!("当前分支不是本地分支：{branch}"),
+                user_message: format!("找不到本地分支：{branch}"),
             })?;
         let local_oid = local_branch.get().target().ok_or_else(|| GitError {
             kind: GitErrorKind::NotFound,
@@ -790,6 +887,7 @@ impl Git2Engine {
         })?;
 
         let upstream_branch = local_branch.upstream().ok();
+        let had_upstream = upstream_branch.is_some();
         let upstream_name = upstream_branch
             .as_ref()
             .and_then(|upstream| upstream.name().ok().flatten().map(str::to_string));
@@ -919,7 +1017,7 @@ impl Git2Engine {
         if rejected_status.is_some() {
             return Ok(PushOutcome::RejectedNonFastForward { remote_ahead });
         }
-        if up_to_date {
+        if up_to_date && had_upstream {
             return Ok(PushOutcome::UpToDate);
         }
 
@@ -938,7 +1036,11 @@ impl Git2Engine {
         self.repo
             .reference(&tracking_ref_name, local_oid, true, "push")
             .map_err(git_error)?;
-        Ok(PushOutcome::Pushed)
+        if up_to_date {
+            Ok(PushOutcome::UpToDate)
+        } else {
+            Ok(PushOutcome::Pushed)
+        }
     }
 
     fn remote_ahead_count(&self, local_oid: Oid, tracking_oid: Option<Oid>) -> Option<usize> {
@@ -1851,6 +1953,30 @@ impl GitEngine for Git2Engine {
         progress: &mut dyn FnMut(SyncProgress),
     ) -> Result<PushOutcome, GitError> {
         self.push_impl(opts, progress)
+    }
+
+    fn fast_forward_branch(
+        &mut self,
+        branch: &str,
+        progress: &mut dyn FnMut(SyncProgress),
+    ) -> Result<(), GitError> {
+        self.fast_forward_branch_impl(branch, progress)
+    }
+
+    fn push_branch(
+        &mut self,
+        branch: &str,
+        force_with_lease: bool,
+        progress: &mut dyn FnMut(SyncProgress),
+    ) -> Result<PushOutcome, GitError> {
+        self.push_branch_impl(
+            branch,
+            PushOptions {
+                force_with_lease,
+                set_upstream: false,
+            },
+            progress,
+        )
     }
 
     fn merge(&mut self, branch: &str) -> Result<(), GitError> {
@@ -5112,6 +5238,244 @@ mod tests {
         assert_eq!(
             config.get_string("branch.feat/graph.merge").unwrap(),
             "refs/heads/feat/graph"
+        );
+    }
+    #[test]
+    fn fast_forward_branch_advances_non_current_branch_only_ref() {
+        let fixture = make_remote_and_seed();
+        let branch = fixture.branch.clone();
+        let base = fixture.base;
+        let mut engine_a = Git2Engine::open(&fixture.a_dir).unwrap();
+        write_file(&fixture.a_dir, "from-a.txt", "from a\n");
+        commit_all(&fixture.repo_a, "a new");
+        let new_oid = head_oid(&fixture.repo_a);
+        assert_eq!(
+            engine_a
+                .push(PushOptions::default(), &mut |_| {})
+                .unwrap(),
+            PushOutcome::Pushed
+        );
+
+        fixture
+            .repo_b
+            .branch(
+                "feature",
+                &fixture.repo_b.find_commit(base).unwrap(),
+                false,
+            )
+            .unwrap();
+        fixture
+            .repo_b
+            .set_head("refs/heads/feature")
+            .unwrap();
+        let mut checkout = git2::build::CheckoutBuilder::new();
+        checkout.force();
+        fixture.repo_b.checkout_head(Some(&mut checkout)).unwrap();
+        let head_before = head_oid(&fixture.repo_b);
+
+        let mut engine_b = Git2Engine::open(&fixture.b_dir).unwrap();
+        let mut progress = Vec::new();
+        engine_b
+            .fast_forward_branch(&branch, &mut |progress_item| progress.push(progress_item))
+            .unwrap();
+        assert!(!progress.is_empty());
+        assert!(progress.iter().all(|item| item.op == SyncOp::Fetch));
+
+        let repo_b = Repository::open(&fixture.b_dir).unwrap();
+        let refname = format!("refs/heads/{branch}");
+        assert_eq!(
+            repo_b.find_reference(&refname).unwrap().target(),
+            Some(new_oid)
+        );
+        assert_eq!(head_oid(&repo_b), head_before);
+        assert_eq!(repo_b.head().unwrap().shorthand(), Some("feature"));
+        assert!(!fixture.b_dir.join("from-a.txt").exists());
+
+        engine_b.fast_forward_branch(&branch, &mut |_| {}).unwrap();
+        assert_eq!(
+            repo_b.find_reference(&refname).unwrap().target(),
+            Some(new_oid)
+        );
+        assert_eq!(head_oid(&repo_b), head_before);
+    }
+
+    #[test]
+    fn fast_forward_branch_rejects_diverged_and_missing_upstream() {
+        let fixture = make_remote_and_seed();
+        let branch = fixture.branch.clone();
+        let base = fixture.base;
+        let mut engine_a = Git2Engine::open(&fixture.a_dir).unwrap();
+        write_file(&fixture.a_dir, "a.txt", "a\n");
+        commit_all(&fixture.repo_a, "a");
+        engine_a
+            .push(PushOptions::default(), &mut |_| {})
+            .unwrap();
+
+        write_file(&fixture.b_dir, "b.txt", "b\n");
+        let b_main = commit_all(&fixture.repo_b, "b");
+        fixture
+            .repo_b
+            .branch(
+                "feature",
+                &fixture.repo_b.find_commit(base).unwrap(),
+                false,
+            )
+            .unwrap();
+        fixture
+            .repo_b
+            .branch("noup", &fixture.repo_b.find_commit(base).unwrap(), false)
+            .unwrap();
+        fixture
+            .repo_b
+            .set_head("refs/heads/feature")
+            .unwrap();
+        let mut checkout = git2::build::CheckoutBuilder::new();
+        checkout.force();
+        fixture.repo_b.checkout_head(Some(&mut checkout)).unwrap();
+
+        let mut engine_b = Git2Engine::open(&fixture.b_dir).unwrap();
+        let err = engine_b
+            .fast_forward_branch(&branch, &mut |_| {})
+            .unwrap_err();
+        assert_eq!(err.kind, GitErrorKind::NonFastForward);
+        let repo_b = Repository::open(&fixture.b_dir).unwrap();
+        assert_eq!(
+            repo_b
+                .find_reference(&format!("refs/heads/{branch}"))
+                .unwrap()
+                .target(),
+            Some(b_main)
+        );
+
+        let err = engine_b
+            .fast_forward_branch("noup", &mut |_| {})
+            .unwrap_err();
+        assert_eq!(err.kind, GitErrorKind::NotFound);
+        assert!(err.user_message.contains("上游"));
+    }
+
+    #[test]
+    fn push_branch_pushes_non_current_branch_and_sets_upstream() {
+        let fixture = make_remote_and_seed();
+        let base = fixture.base;
+        let main_branch = fixture.branch.clone();
+        fixture
+            .repo_b
+            .branch(
+                "feat/push",
+                &fixture.repo_b.find_commit(base).unwrap(),
+                false,
+            )
+            .unwrap();
+        fixture
+            .repo_b
+            .set_head("refs/heads/feat/push")
+            .unwrap();
+        let mut checkout = git2::build::CheckoutBuilder::new();
+        checkout.force();
+        fixture.repo_b.checkout_head(Some(&mut checkout)).unwrap();
+        write_file(&fixture.b_dir, "feat.txt", "feat\n");
+        let feat_oid = commit_all(&fixture.repo_b, "feat");
+        fixture
+            .repo_b
+            .set_head(&format!("refs/heads/{main_branch}"))
+            .unwrap();
+        let mut checkout = git2::build::CheckoutBuilder::new();
+        checkout.force();
+        fixture.repo_b.checkout_head(Some(&mut checkout)).unwrap();
+
+        let mut engine_b = Git2Engine::open(&fixture.b_dir).unwrap();
+        let mut progress = Vec::new();
+        let outcome = engine_b
+            .push_branch("feat/push", false, &mut |progress_item| {
+                progress.push(progress_item)
+            })
+            .unwrap();
+        assert_eq!(outcome, PushOutcome::Pushed);
+        assert!(!progress.is_empty());
+        assert!(progress.iter().all(|item| item.op == SyncOp::Push));
+
+        let bare = Repository::open_bare(&fixture.bare).unwrap();
+        assert_eq!(
+            bare.find_reference("refs/heads/feat/push")
+                .unwrap()
+                .target(),
+            Some(feat_oid)
+        );
+        let config = fixture.repo_b.config().unwrap();
+        assert_eq!(
+            config.get_string("branch.feat/push.remote").unwrap(),
+            "origin"
+        );
+        assert_eq!(
+            config.get_string("branch.feat/push.merge").unwrap(),
+            "refs/heads/feat/push"
+        );
+        let branches = engine_b.branches().unwrap();
+        let feat = branches
+            .iter()
+            .find(|branch| !branch.is_remote && branch.name == "feat/push")
+            .unwrap();
+        assert_eq!(feat.upstream.as_deref(), Some("origin/feat/push"));
+        let repo_b = Repository::open(&fixture.b_dir).unwrap();
+        assert_eq!(
+            repo_b.head().unwrap().shorthand(),
+            Some(main_branch.as_str())
+        );
+    }
+
+    #[test]
+    fn push_branch_non_fast_forward_is_rejected() {
+        let fixture = make_remote_and_seed();
+        let base = fixture.base;
+        let main_branch = fixture.branch.clone();
+        fixture
+            .repo_a
+            .branch("feat", &fixture.repo_a.find_commit(base).unwrap(), false)
+            .unwrap();
+        fixture.repo_a.set_head("refs/heads/feat").unwrap();
+        let mut checkout = git2::build::CheckoutBuilder::new();
+        checkout.force();
+        fixture.repo_a.checkout_head(Some(&mut checkout)).unwrap();
+        write_file(&fixture.a_dir, "a-feat.txt", "a\n");
+        let a_oid = commit_all(&fixture.repo_a, "a feat");
+        {
+            let mut remote = fixture.repo_a.find_remote("origin").unwrap();
+            remote
+                .push(&["refs/heads/feat:refs/heads/feat"], None)
+                .unwrap();
+        }
+
+        fixture
+            .repo_b
+            .branch("feat", &fixture.repo_b.find_commit(base).unwrap(), false)
+            .unwrap();
+        fixture.repo_b.set_head("refs/heads/feat").unwrap();
+        let mut checkout = git2::build::CheckoutBuilder::new();
+        checkout.force();
+        fixture.repo_b.checkout_head(Some(&mut checkout)).unwrap();
+        write_file(&fixture.b_dir, "b-feat.txt", "b\n");
+        commit_all(&fixture.repo_b, "b feat");
+        fixture
+            .repo_b
+            .set_head(&format!("refs/heads/{main_branch}"))
+            .unwrap();
+        let mut checkout = git2::build::CheckoutBuilder::new();
+        checkout.force();
+        fixture.repo_b.checkout_head(Some(&mut checkout)).unwrap();
+
+        let mut engine_b = Git2Engine::open(&fixture.b_dir).unwrap();
+        let outcome = engine_b
+            .push_branch("feat", false, &mut |_| {})
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            PushOutcome::RejectedNonFastForward { .. }
+        ));
+        let bare = Repository::open_bare(&fixture.bare).unwrap();
+        assert_eq!(
+            bare.find_reference("refs/heads/feat").unwrap().target(),
+            Some(a_oid)
         );
     }
 }
