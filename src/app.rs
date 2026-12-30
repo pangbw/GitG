@@ -958,6 +958,8 @@ pub struct GitGApp {
     pub size_applied: bool,
     /// 尺寸来源（flag / env / default），仅用于启动日志。
     pub size_source: Option<&'static str>,
+    /// 是否已经对默认尺寸做过工作区收缩（只做一次）。
+    pub size_clamped: bool,
 }
 
 impl GitGApp {
@@ -1777,6 +1779,17 @@ fn parse_size_value(raw: &str) -> Option<(f32, f32)> {
     }
 }
 
+/// 未显式指定尺寸时，把默认窗口尺寸收缩到显示器工作区内；无需收缩返回 None。
+pub fn clamp_default_size(window_w: f32, window_h: f32, work_w: f32, work_h: f32) -> Option<(f32, f32)> {
+    let max_w = (work_w - 8.0).max(320.0);
+    let max_h = (work_h - 32.0).max(240.0);
+    if window_w > max_w || window_h > max_h {
+        Some((window_w.min(max_w), window_h.min(max_h)))
+    } else {
+        None
+    }
+}
+
 /// 去掉 `--zoom <f>` / `--size WxH` 及其取值之后剩下的第一个非选项参数（仓库路径）。
 pub fn first_positional_arg(args: &[String]) -> Option<&str> {
     let mut i = 0;
@@ -1815,6 +1828,25 @@ impl GitGApp {
                     self.size_source.unwrap_or("default")
                 );
             }
+        }
+    }
+
+    /// 仅在未显式指定 --size / GITG_SIZE 时，把默认尺寸收缩进显示器工作区（小屏设备用），触发时打日志。
+    fn clamp_default_size(&mut self, ui: &mut Ui<'_>) {
+        if self.size_clamped || self.requested_size.is_some() {
+            return;
+        }
+        let Some(monitor) = ui.window_monitor() else {
+            return;
+        };
+        let (w, h) = ui.window_size();
+        if let Some((nw, nh)) = clamp_default_size(w, h, monitor.work_area.w, monitor.work_area.h) {
+            self.size_clamped = true;
+            ui.set_window_size(nw, nh);
+            eprintln!(
+                "[gitg] clamp window {w:.0}x{h:.0} -> {nw:.0}x{nh:.0} (work area {:.0}x{:.0})",
+                monitor.work_area.w, monitor.work_area.h
+            );
         }
     }
 
@@ -1857,6 +1889,7 @@ impl App for GitGApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         self.apply_theme(ui);
         self.apply_requested_zoom(ui);
+        self.clamp_default_size(ui);
         self.log_viewport(ui);
         self.process_events();
         self.handle_dropped_files(ui);
@@ -2430,6 +2463,16 @@ mod tests {
         assert_eq!(validate_zoom("NaN"), None);
         assert_eq!(validate_zoom("inf"), None);
         assert_eq!(validate_zoom("abc"), None);
+    }
+
+    #[test]
+    fn clamp_default_size_fits_or_shrinks_into_work_area() {
+        // 工作区足够大：不收缩。
+        assert_eq!(clamp_default_size(1100.0, 720.0, 1440.0, 900.0), None);
+        // 1366×768 @125%（逻辑工作区 1093×614）：默认 1100×720 超界 -> 收缩。
+        assert_eq!(clamp_default_size(1100.0, 720.0, 1093.0, 614.0), Some((1085.0, 582.0)));
+        // 只有高度超界。
+        assert_eq!(clamp_default_size(900.0, 720.0, 1440.0, 600.0), Some((900.0, 568.0)));
     }
 
     #[test]
