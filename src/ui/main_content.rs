@@ -47,7 +47,7 @@ fn short_hash(hash: &str) -> String {
 pub fn render(ui: &mut Ui<'_>, app: &mut GitGApp) {
     let theme = ui.theme();
     let GitGApp { repos, active, view } = app;
-    let Some(session) = repos.get(*active) else {
+    let Some(session) = repos.get_mut(*active) else {
         ui.column()
             .fill()
             .items_center()
@@ -79,6 +79,7 @@ pub fn render(ui: &mut Ui<'_>, app: &mut GitGApp) {
     let graph_width = graph_column_width(rows);
     let head_text = head_label(session.snapshot.as_ref());
     let mut filter_clicked = false;
+    let mut sync_action = None;
 
     ui.column()
         .fill()
@@ -114,6 +115,7 @@ pub fn render(ui: &mut Ui<'_>, app: &mut GitGApp) {
                     }
                 });
             ui.separator();
+            sync_action = super::sync_bar::render(ui, session, view);
 
             if rows.is_empty() {
                 ui.column()
@@ -183,6 +185,19 @@ pub fn render(ui: &mut Ui<'_>, app: &mut GitGApp) {
 
             super::drawer::render(ui, session, view);
         });
+
+    if let Some(action) = sync_action {
+        match action {
+            super::sync_bar::SyncBarAction::Continue => session.start_continue(),
+            super::sync_bar::SyncBarAction::Pull => {
+                session.push_rejected = None;
+                session.start_pull(view.pull_strategy);
+            }
+            super::sync_bar::SyncBarAction::DismissReject => {
+                session.push_rejected = None;
+            }
+        }
+    }
 }
 
 fn render_graph_row(

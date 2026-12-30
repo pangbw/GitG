@@ -5,7 +5,7 @@ use cpui::{App, Key, Shortcut, Ui};
 
 use crate::git::types::{
     CommitDetail, DiffArea, EntryKind, FileDiff, GraphRow, HeadState, Job, JobState, PullStrategy,
-    PushOptions, PushOutcome, RepoMeta, RepoOpState, Snapshot, SyncOp,
+    PushOptions, PushOutcome, RepoMeta, RepoOpState, Snapshot, SyncOp, SyncProgress,
 };
 use crate::git::worker::{EventRx, OpKind, OpOutcome, RepoEvent, RepoHandle};
 
@@ -14,6 +14,9 @@ pub const TOAST_DURATION: Duration = Duration::from_secs(3);
 
 /// 图视图请求的最近提交数量。
 pub const GRAPH_LIMIT: usize = 200;
+
+/// 应用唯一模态遮罩层使用的对话框 key。
+pub const MODAL_DIALOG_KEY: &str = "gitg.modal";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastKind {
@@ -156,6 +159,12 @@ pub struct RepoSession {
     pub syncing: bool,
     /// 当前正在执行的同步操作，用于放置 spinner。
     pub syncing_op: Option<SyncOp>,
+    /// 操作运行期间 worker 报告的最新同步进度。
+    pub sync_progress: Option<SyncProgress>,
+    /// 当 sync bar 显示非快进 push 拒绝时存在。
+    pub push_rejected: Option<Option<usize>>,
+    /// 是否已经执行过首次冲突自动选择。
+    pub conflict_autoselect_done: bool,
 }
 
 impl RepoSession {
@@ -173,6 +182,7 @@ impl RepoSession {
     pub fn start_fetch(&mut self) {
         self.syncing = true;
         self.syncing_op = Some(SyncOp::Fetch);
+        self.sync_progress = None;
         self.index_indicator.percent = None;
         self.handle.fetch();
     }
@@ -180,18 +190,334 @@ impl RepoSession {
     pub fn start_pull(&mut self, strategy: PullStrategy) {
         self.syncing = true;
         self.syncing_op = Some(SyncOp::Pull);
+        self.sync_progress = None;
         self.index_indicator.percent = None;
         self.handle.pull(strategy);
     }
 
     pub fn start_push(&mut self) {
-        self.syncing = true;
-        self.syncing_op = Some(SyncOp::Push);
-        self.index_indicator.percent = None;
-        self.handle.push(PushOptions {
+        self.start_push_with(PushOptions {
             force_with_lease: false,
             set_upstream: false,
         });
+    }
+
+    pub fn start_push_with(&mut self, opts: PushOptions) {
+        self.syncing = true;
+        self.syncing_op = Some(SyncOp::Push);
+        self.sync_progress = None;
+        self.index_indicator.percent = None;
+        self.handle.push(opts);
+    }
+
+    pub fn start_continue(&mut self) {
+        self.syncing = true;
+        self.syncing_op = None;
+        self.sync_progress = None;
+        self.index_indicator.percent = None;
+        self.handle.continue_op();
+    }
+
+    pub fn start_abort(&mut self) {
+        self.syncing = true;
+        self.syncing_op = None;
+        self.sync_progress = None;
+        self.index_indicator.percent = None;
+        self.handle.abort_op();
+    }
+}
+
+/// 居中显示在应用上方、带半透明遮罩的模态对话框。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Modal {
+    FirstPush { branch: String, remote: String },
+    ForceWithLease { remote_ahead: Option<usize> },
+    AbortOp { rebasing: bool },
+    ContinueBlocked { conflicts: usize, rebasing: bool },
+}
+
+/// 同步操作运行期间 sync bar 显示的进度载荷。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncBarProgress {
+    pub op: Option<SyncOp>,
+    pub stage: Option<String>,
+    pub done: Option<u64>,
+    pub total: Option<u64>,
+    pub percent: Option<u8>,
+}
+
+/// sync bar 显示的状态，按优先级排列。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncBarState {
+    None,
+    Progress(SyncBarProgress),
+    Merge {
+        source: String,
+        target: String,
+        conflicts: usize,
+    },
+    Rebase {
+        source: String,
+        target: String,
+        step: u32,
+        total: Option<u32>,
+        conflicts: usize,
+    },
+    OtherOp {
+        label: String,
+        conflicts: usize,
+        rebasing: bool,
+    },
+    Rejected {
+        branch: String,
+        remote_ahead: Option<usize>,
+    },
+}
+
+/// 根据分支的 upstream 配置决定点击 push 时应执行的操作。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PushEntry {
+    FirstPush { branch: String, remote: String },
+    PushNow,
+}
+
+/// 从 snapshot head 获取当前分支名，回退到仓库 metadata。
+pub fn current_branch_name(session: &RepoSession) -> Option<String> {
+    if let Some(snapshot) = session.snapshot.as_ref() {
+        if let HeadState::Normal { branch, .. } = &snapshot.head {
+            return Some(branch.clone());
+        }
+    }
+    if let Some(meta) = &session.meta {
+        if let Some(branch) = meta
+            .branches
+            .iter()
+            .find(|branch| branch.is_current && !branch.is_remote)
+        {
+            return Some(branch.name.clone());
+        }
+        if let Some(worktree) = meta
+            .worktrees
+            .iter()
+            .find(|worktree| worktree.is_current || worktree.path == session.path)
+        {
+            if let Some(branch) = worktree.branch.as_deref().filter(|name| !name.is_empty()) {
+                return Some(branch.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 当前 worktree/分支的 upstream 目标（如果已配置）。
+pub fn current_upstream(session: &RepoSession) -> Option<String> {
+    let meta = session.meta.as_ref()?;
+    if let Some(worktree) = meta
+        .worktrees
+        .iter()
+        .find(|worktree| worktree.is_current || worktree.path == session.path)
+    {
+        if let Some(upstream) = worktree
+            .upstream
+            .as_deref()
+            .map(str::trim)
+            .filter(|upstream| !upstream.is_empty())
+        {
+            return Some(upstream.to_string());
+        }
+    }
+    if let Some(branch) = meta
+        .branches
+        .iter()
+        .find(|branch| branch.is_current && !branch.is_remote)
+    {
+        if let Some(upstream) = branch
+            .upstream
+            .as_deref()
+            .map(str::trim)
+            .filter(|upstream| !upstream.is_empty())
+        {
+            return Some(upstream.to_string());
+        }
+    }
+    None
+}
+
+/// 同步进度条中显示的目标。
+pub fn sync_target(session: &RepoSession) -> String {
+    current_upstream(session).unwrap_or_else(|| "origin".to_string())
+}
+
+/// 选择 sync bar 状态，优先级为 progress > merge/rebase > reject > none。
+pub fn pick_sync_bar(session: &RepoSession) -> SyncBarState {
+    if session.syncing || session.sync_progress.is_some() {
+        let progress = match &session.sync_progress {
+            Some(progress) => SyncBarProgress {
+                op: Some(progress.op),
+                stage: Some(progress.stage.clone()),
+                done: Some(progress.done),
+                total: progress.total,
+                percent: progress.percent,
+            },
+            None => SyncBarProgress {
+                op: session.syncing_op,
+                stage: None,
+                done: None,
+                total: None,
+                percent: session.index_indicator.percent,
+            },
+        };
+        return SyncBarState::Progress(progress);
+    }
+
+    let op_state = session
+        .meta
+        .as_ref()
+        .map(|meta| &meta.op_state)
+        .or_else(|| session.snapshot.as_ref().map(|snapshot| &snapshot.op_state));
+    let conflicts = session
+        .snapshot
+        .as_ref()
+        .map(|snapshot| snapshot.conflicts.len())
+        .unwrap_or(0);
+    if let Some(op_state) = op_state {
+        match op_state {
+            RepoOpState::None => {}
+            RepoOpState::Merging { source, target } => {
+                return SyncBarState::Merge {
+                    source: source.clone(),
+                    target: target.clone(),
+                    conflicts,
+                };
+            }
+            RepoOpState::Rebasing {
+                source,
+                target,
+                step,
+                total,
+            } => {
+                return SyncBarState::Rebase {
+                    source: source.clone(),
+                    target: target.clone(),
+                    step: *step,
+                    total: *total,
+                    conflicts,
+                };
+            }
+            RepoOpState::CherryPick { .. } => {
+                return SyncBarState::OtherOp {
+                    label: "Cherry-pick 中".to_string(),
+                    conflicts,
+                    rebasing: false,
+                };
+            }
+            RepoOpState::Revert { .. } => {
+                return SyncBarState::OtherOp {
+                    label: "Revert 中".to_string(),
+                    conflicts,
+                    rebasing: false,
+                };
+            }
+        }
+    }
+
+    if let Some(remote_ahead) = session.push_rejected {
+        let branch = current_branch_name(session).unwrap_or_else(|| "HEAD".to_string());
+        return SyncBarState::Rejected {
+            branch,
+            remote_ahead,
+        };
+    }
+    SyncBarState::None
+}
+
+/// push 被拒时 sync bar 的文本。
+pub fn rejected_sync_text(branch: &str, remote_ahead: Option<usize>) -> String {
+    match remote_ahead {
+        Some(count) => format!(
+            "⚠ 推送被拒（非快进）· origin/{branch} 有 {count} 个本地没有的提交"
+        ),
+        None => format!("⚠ 推送被拒（非快进）· origin/{branch} 远端有新提交"),
+    }
+}
+
+/// 合并进行中时 sync bar 的文本。
+pub fn merge_sync_text(source: &str, target: &str, conflicts: usize) -> String {
+    if conflicts > 0 {
+        format!(
+            "合并中 · {source} → {target} · 还有 {conflicts} 个冲突未解决 — 在外部编辑器解决并标记已解决后，再点『继续合并』"
+        )
+    } else {
+        format!(
+            "合并中 · {source} → {target} · 冲突已全部标记为已解决，可以继续"
+        )
+    }
+}
+
+/// rebase 进行中时 sync bar 的文本。
+pub fn rebase_sync_text(
+    source: &str,
+    target: &str,
+    step: u32,
+    total: Option<u32>,
+    conflicts: usize,
+) -> String {
+    let prefix = match total {
+        Some(total) => format!("变基中 {step}/{total} · {source} → {target}"),
+        None => format!("变基中 {step} · {source} → {target}"),
+    };
+    if conflicts > 0 {
+        format!("{prefix} · 还有 {conflicts} 个冲突未解决")
+    } else {
+        format!("{prefix} · 冲突已全部标记为已解决，可以继续")
+    }
+}
+
+/// 决定 push 时是打开首次 push 对话框还是直接推送。
+pub fn push_entry(session: &RepoSession) -> PushEntry {
+    let branch = match session.snapshot.as_ref().map(|snapshot| &snapshot.head) {
+        Some(HeadState::Normal { branch, .. }) => branch.clone(),
+        _ => return PushEntry::PushNow,
+    };
+    let Some(meta) = session.meta.as_ref() else {
+        return PushEntry::PushNow;
+    };
+    let mut known = false;
+    if let Some(worktree) = meta
+        .worktrees
+        .iter()
+        .find(|worktree| worktree.is_current || worktree.path == session.path)
+    {
+        known = true;
+        if worktree
+            .upstream
+            .as_deref()
+            .is_some_and(|upstream| !upstream.trim().is_empty())
+        {
+            return PushEntry::PushNow;
+        }
+    }
+    if let Some(info) = meta
+        .branches
+        .iter()
+        .find(|info| !info.is_remote && (info.is_current || info.name == branch))
+    {
+        known = true;
+        if info
+            .upstream
+            .as_deref()
+            .is_some_and(|upstream| !upstream.trim().is_empty())
+        {
+            return PushEntry::PushNow;
+        }
+    }
+    if known {
+        PushEntry::FirstPush {
+            branch,
+            remote: "origin".to_string(),
+        }
+    } else {
+        PushEntry::PushNow
     }
 }
 
@@ -262,6 +588,7 @@ pub struct ViewState {
     pub commit_file: Option<PathBuf>,
     pub pull_menu_open: bool,
     pub pull_strategy: PullStrategy,
+    pub modal: Option<Modal>,
 }
 
 impl Default for ViewState {
@@ -281,6 +608,7 @@ impl Default for ViewState {
             commit_file: None,
             pull_menu_open: false,
             pull_strategy: PullStrategy::Merge,
+            modal: None,
         }
     }
 }
@@ -359,6 +687,9 @@ impl GitGApp {
             index_indicator: IndexIndicator::default(),
             syncing: false,
             syncing_op: None,
+            sync_progress: None,
+            push_rejected: None,
+            conflict_autoselect_done: false,
         };
         session.request_snapshot();
         session.handle.graph(GRAPH_LIMIT, 0);
@@ -420,6 +751,43 @@ impl GitGApp {
         try_submit_commit(view, snapshot, &session.handle)
     }
 
+    /// 关闭已打开的模态框，不执行任何操作。
+    pub fn cancel_modal(&mut self) {
+        self.view.modal = None;
+    }
+
+    /// 确认已打开的模态框，应用其主要操作。
+    pub fn confirm_modal(&mut self) {
+        let Some(modal) = self.view.modal.clone() else {
+            return;
+        };
+        self.view.modal = None;
+        match modal {
+            Modal::ContinueBlocked { .. } => {}
+            Modal::FirstPush { .. } => {
+                if let Some(session) = self.current_mut() {
+                    session.start_push_with(PushOptions {
+                        force_with_lease: false,
+                        set_upstream: true,
+                    });
+                }
+            }
+            Modal::ForceWithLease { .. } => {
+                if let Some(session) = self.current_mut() {
+                    session.start_push_with(PushOptions {
+                        force_with_lease: true,
+                        set_upstream: false,
+                    });
+                }
+            }
+            Modal::AbortOp { .. } => {
+                if let Some(session) = self.current_mut() {
+                    session.start_abort();
+                }
+            }
+        }
+    }
+
     fn process_events(&mut self) {
         let Self { repos, active, view } = self;
         let active_index = *active;
@@ -437,8 +805,16 @@ impl GitGApp {
                             .as_ref()
                             .is_some_and(|head| head != &snapshot.head);
                         let head_state = snapshot.head.clone();
+                        let conflict_paths: Vec<PathBuf> = snapshot
+                            .conflicts
+                            .iter()
+                            .map(|conflict| conflict.path.clone())
+                            .collect();
                         session.snapshot = Some(snapshot);
                         session.index_indicator.mark_done(Instant::now());
+                        if conflict_paths.is_empty() {
+                            session.conflict_autoselect_done = false;
+                        }
                         if is_active {
                             let rows = session
                                 .snapshot
@@ -452,6 +828,26 @@ impl GitGApp {
                                     view.current_object = Some(CurrentObject::Commit {
                                         oid: oid.clone(),
                                     });
+                                }
+                            }
+                            if let Some(first_conflict) = conflict_paths.first() {
+                                if !session.conflict_autoselect_done {
+                                    let eligible = matches!(
+                                        view.current_object,
+                                        None | Some(CurrentObject::Commit { .. })
+                                    );
+                                    if eligible && view.selected.is_none() {
+                                        view.selected = Some(RowKey {
+                                            section: ListSection::Conflict,
+                                            path: first_conflict.clone(),
+                                        });
+                                        view.current_object =
+                                            Some(CurrentObject::Change {
+                                                section: ListSection::Conflict,
+                                                path: first_conflict.clone(),
+                                            });
+                                    }
+                                    session.conflict_autoselect_done = true;
                                 }
                             }
                         }
@@ -502,6 +898,7 @@ impl GitGApp {
                     }
                     RepoEvent::SyncProgress(progress) => {
                         session.index_indicator.percent = progress.percent;
+                        session.sync_progress = Some(progress);
                     }
                     RepoEvent::CommitDetail { oid, result, .. } => {
                         let active = is_active
@@ -575,6 +972,7 @@ impl GitGApp {
                             session.active_job = None;
                             session.syncing = false;
                             session.syncing_op = None;
+                            session.sync_progress = None;
                             session.index_indicator.last_done_at = Some(now);
                         } else {
                             session.active_job = Some(job);
@@ -585,11 +983,10 @@ impl GitGApp {
                         view.toast = Some(Toast::error(err.user_message));
                     }
                     RepoEvent::OpFinished { op, result, .. } => {
-                        if matches!(op, OpKind::Fetch | OpKind::Pull | OpKind::Push) {
-                            session.syncing = false;
-                            session.syncing_op = None;
-                            session.index_indicator.percent = None;
-                        }
+                        session.syncing = false;
+                        session.syncing_op = None;
+                        session.sync_progress = None;
+                        session.index_indicator.percent = None;
                         session.request_meta();
                         match (op, result) {
                             (OpKind::Commit, Ok(OpOutcome::Commit { oid })) => {
@@ -613,13 +1010,24 @@ impl GitGApp {
                                     )));
                                 }
                             }
-                            (
-                                OpKind::Push,
-                                Ok(OpOutcome::Push(PushOutcome::RejectedNonFastForward {
-                                    ..
-                                })),
-                            ) => {
-                                view.toast = Some(Toast::error("推送被拒（非快进）"));
+                            (OpKind::Push, Ok(OpOutcome::Push(outcome))) => {
+                                match outcome {
+                                    PushOutcome::Pushed | PushOutcome::UpToDate => {
+                                        session.push_rejected = None;
+                                    }
+                                    PushOutcome::RejectedNonFastForward { remote_ahead } => {
+                                        session.push_rejected = Some(remote_ahead);
+                                    }
+                                    PushOutcome::AuthFailed => {
+                                        if is_active {
+                                            view.toast =
+                                                Some(Toast::error("推送失败：认证失败"));
+                                        }
+                                    }
+                                }
+                            }
+                            (OpKind::Fetch | OpKind::Pull, Ok(_outcome)) => {
+                                session.push_rejected = None;
                             }
                             (op, Ok(_outcome)) => {
                                 if is_active
@@ -729,6 +1137,16 @@ impl GitGApp {
     }
 
     fn handle_keyboard(&mut self, ui: &mut Ui<'_>) {
+        if self.view.modal.is_some() {
+            if ui.take_key(Key::Escape) {
+                self.cancel_modal();
+                ui.close_dialog(MODAL_DIALOG_KEY);
+            } else if ui.take_key(Key::Enter) {
+                self.confirm_modal();
+                ui.close_dialog(MODAL_DIALOG_KEY);
+            }
+            return;
+        }
         if ui.take_key(Key::Escape) {
             if self.is_editing() {
                 ui.clear_focus();
@@ -1155,7 +1573,10 @@ pub fn repair_view_rows(view: &mut ViewState, rows: &[Row]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::types::{Change, FileStatus, HeadState};
+    use crate::git::types::{
+        BranchInfo, Capabilities, Change, FileStatus, HeadState, RepoMeta, RepoOpState,
+        SyncProgress, WorktreeInfo,
+    };
     use cpui::{Context, Key, Offscreen, Shortcut, Theme};
 
     fn status(
@@ -1314,6 +1735,7 @@ mod tests {
             commit_file: None,
             pull_menu_open: false,
             pull_strategy: PullStrategy::Merge,
+            modal: None,
         };
         repair_view_rows(&mut view, &rows);
         assert!(view.selected.is_none());
@@ -1829,9 +2251,10 @@ mod tests {
         );
 
         // Bar B 64 + 分隔条 = 65；main 从 280 sidebar + 1 分隔条 = 281 之后开始。
-        // 表头 34 + 分隔线 = 35；第二行中心 = 65 + 35 + 30 + 15。
+        // Header 34 + 分隔条 = 35；fixture 留下了 MERGE_HEAD，因此 sync bar 增加
+        // 32 + 1；第二行中心 = 65 + 35 + 33 + 30 + 15。
         let x = 281.0 + 46.0 + 120.0;
-        let y = 65.0 + 34.0 + 1.0 + 30.0 + 15.0;
+        let y = 65.0 + 34.0 + 1.0 + 33.0 + 30.0 + 15.0;
         ctx.input.pointer = Some((x, y));
         ctx.input.pressed = true;
         ctx.frame(&mut target, &mut app);
@@ -2241,6 +2664,389 @@ mod tests {
         let toast = app.view.toast.as_ref().expect("fetch error toast");
         assert_eq!(toast.kind, ToastKind::Error);
         assert!(toast.message.contains("origin"));
+
+        for session in &app.repos {
+            session.handle.shutdown();
+        }
+    }
+
+    fn test_meta(
+        op_state: RepoOpState,
+        worktrees: Vec<WorktreeInfo>,
+        branches: Vec<BranchInfo>,
+    ) -> RepoMeta {
+        RepoMeta {
+            op_state,
+            worktrees,
+            branches,
+            capabilities: Capabilities::default(),
+        }
+    }
+
+    fn test_worktree(
+        branch: &str,
+        path: &Path,
+        upstream: Option<&str>,
+    ) -> WorktreeInfo {
+        WorktreeInfo {
+            name: "repo".to_string(),
+            branch: Some(branch.to_string()),
+            path: path.to_path_buf(),
+            is_current: true,
+            is_main: true,
+            upstream: upstream.map(str::to_string),
+            ahead: None,
+            behind: None,
+            dirty_count: None,
+            detached: false,
+            head_oid: Some("abc123".to_string()),
+        }
+    }
+
+    fn test_branch(name: &str, is_current: bool, upstream: Option<&str>) -> BranchInfo {
+        BranchInfo {
+            name: name.to_string(),
+            is_current,
+            is_remote: false,
+            upstream: upstream.map(str::to_string),
+            ahead: None,
+            behind: None,
+            oid: "abc123".to_string(),
+        }
+    }
+
+    fn normal_snapshot(branch: &str) -> Snapshot {
+        Snapshot::new(
+            HeadState::Normal {
+                branch: branch.to_string(),
+                oid: "abc123".to_string(),
+                ahead: None,
+                behind: None,
+            },
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn pick_sync_bar_respects_priority_order() {
+        let dir = crate::git::test_support::repo_unborn();
+        let mut app = GitGApp::default();
+        app.open_repo(dir.path()).unwrap();
+        let session = app.current_mut().unwrap();
+        session.snapshot = Some(Snapshot::new(
+            HeadState::Normal {
+                branch: "main".to_string(),
+                oid: "abc123".to_string(),
+                ahead: None,
+                behind: None,
+            },
+            vec![
+                status("conflict.txt", None, None, true),
+                status("other.txt", None, None, true),
+            ],
+        ));
+        session.meta = Some(test_meta(
+            RepoOpState::Merging {
+                source: "feature".to_string(),
+                target: "main".to_string(),
+            },
+            Vec::new(),
+            Vec::new(),
+        ));
+        session.push_rejected = Some(Some(2));
+        session.syncing = true;
+        session.sync_progress = Some(SyncProgress {
+            op: SyncOp::Fetch,
+            stage: "counting".to_string(),
+            done: 3,
+            total: Some(10),
+            percent: Some(30),
+        });
+
+        match pick_sync_bar(session) {
+            SyncBarState::Progress(progress) => {
+                assert_eq!(progress.op, Some(SyncOp::Fetch));
+                assert_eq!(progress.stage.as_deref(), Some("counting"));
+                assert_eq!(progress.done, Some(3));
+                assert_eq!(progress.total, Some(10));
+                assert_eq!(progress.percent, Some(30));
+            }
+            other => panic!("expected progress state, got {other:?}"),
+        }
+
+        session.syncing = false;
+        session.sync_progress = None;
+        assert_eq!(
+            pick_sync_bar(session),
+            SyncBarState::Merge {
+                source: "feature".to_string(),
+                target: "main".to_string(),
+                conflicts: 2,
+            }
+        );
+
+        session.meta.as_mut().unwrap().op_state = RepoOpState::None;
+        assert_eq!(
+            pick_sync_bar(session),
+            SyncBarState::Rejected {
+                branch: "main".to_string(),
+                remote_ahead: Some(2),
+            }
+        );
+
+        session.push_rejected = None;
+        assert_eq!(pick_sync_bar(session), SyncBarState::None);
+        session.handle.shutdown();
+    }
+
+    #[test]
+    fn sync_bar_texts_cover_reject_merge_and_rebase() {
+        let rejected = rejected_sync_text("main", Some(3));
+        assert!(rejected.contains("推送被拒（非快进）"));
+        assert!(rejected.contains("origin/main"));
+        assert!(rejected.contains("3 个本地没有的提交"));
+        let rejected_unknown = rejected_sync_text("feature", None);
+        assert!(rejected_unknown.contains("origin/feature"));
+        assert!(rejected_unknown.contains("远端有新提交"));
+
+        let merge_conflicts = merge_sync_text("feature", "main", 2);
+        assert!(merge_conflicts.contains("合并中 · feature → main"));
+        assert!(merge_conflicts.contains("还有 2 个冲突未解决"));
+        assert!(merge_conflicts.contains("继续合并"));
+        let merge_clean = merge_sync_text("feature", "main", 0);
+        assert!(merge_clean.contains("合并中 · feature → main"));
+        assert!(merge_clean.contains("冲突已全部标记为已解决，可以继续"));
+
+        let rebase_step = rebase_sync_text("feature", "main", 2, Some(5), 1);
+        assert!(rebase_step.contains("变基中 2/5 · feature → main"));
+        assert!(rebase_step.contains("还有 1 个冲突未解决"));
+        let rebase_total_none = rebase_sync_text("feature", "main", 2, None, 0);
+        assert!(rebase_total_none.contains("变基中 2 · feature → main"));
+        assert!(rebase_total_none.contains("冲突已全部标记为已解决，可以继续"));
+    }
+
+    #[test]
+    fn push_entry_uses_upstream_presence() {
+        let dir = crate::git::test_support::repo_unborn();
+        let mut app = GitGApp::default();
+        app.open_repo(dir.path()).unwrap();
+        let session = app.current_mut().unwrap();
+        session.snapshot = Some(normal_snapshot("main"));
+        let path = session.path.clone();
+
+        // 无 metadata：假设 upstream 存在并直接 push。
+        assert_eq!(push_entry(session), PushEntry::PushNow);
+
+        // worktree 报告无 upstream 且分支也报告没有：首次 push 模态框。
+        session.meta = Some(test_meta(
+            RepoOpState::None,
+            vec![test_worktree("main", &path, None)],
+            vec![test_branch("main", true, None)],
+        ));
+        assert_eq!(
+            push_entry(session),
+            PushEntry::FirstPush {
+                branch: "main".to_string(),
+                remote: "origin".to_string(),
+            }
+        );
+
+        // worktree 存在 upstream：直接 push。
+        session.meta = Some(test_meta(
+            RepoOpState::None,
+            vec![test_worktree("main", &path, Some("origin/main"))],
+            vec![test_branch("main", true, Some("origin/main"))],
+        ));
+        assert_eq!(push_entry(session), PushEntry::PushNow);
+
+        // worktree 无 upstream，但当前分支 metadata 有：直接 push。
+        session.meta = Some(test_meta(
+            RepoOpState::None,
+            vec![test_worktree("main", &path, None)],
+            vec![test_branch("main", true, Some("origin/main"))],
+        ));
+        assert_eq!(push_entry(session), PushEntry::PushNow);
+
+        // meta 完全没有当前 worktree/分支：假设 upstream 存在。
+        session.meta = Some(test_meta(RepoOpState::None, Vec::new(), Vec::new()));
+        assert_eq!(push_entry(session), PushEntry::PushNow);
+        session.handle.shutdown();
+    }
+
+    fn repo_with_merge_conflict() -> tempfile::TempDir {
+        use git2::{IndexAddOption, MergeOptions, Oid, Repository, Signature};
+        use std::fs;
+
+        fn write(root: &Path, name: &str, content: &str) {
+            fs::write(root.join(name), content).expect("write fixture file");
+        }
+        fn commit_all(repo: &Repository, message: &str) -> Oid {
+            let mut index = repo.index().expect("index");
+            index
+                .add_all(["*"].iter(), IndexAddOption::DEFAULT, None)
+                .expect("add all");
+            index.write().expect("write index");
+            let tree_id = index.write_tree().expect("write tree");
+            let tree = repo.find_tree(tree_id).expect("find tree");
+            let signature = Signature::now("Test", "test@example.com").expect("signature");
+            let parents: Vec<git2::Commit<'_>> = repo
+                .head()
+                .ok()
+                .and_then(|head| head.peel_to_commit().ok())
+                .into_iter()
+                .collect();
+            let parent_refs: Vec<&git2::Commit<'_>> = parents.iter().collect();
+            repo.commit(
+                Some("HEAD"),
+                &signature,
+                &signature,
+                message,
+                &tree,
+                &parent_refs,
+            )
+            .expect("commit")
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = Repository::init(dir.path()).expect("init repo");
+        {
+            let mut config = repo.config().expect("repo config");
+            config.set_str("user.name", "Test").expect("user.name");
+            config
+                .set_str("user.email", "test@example.com")
+                .expect("user.email");
+        }
+        write(dir.path(), "conflict.txt", "base\n");
+        let base = commit_all(&repo, "base");
+        let main_branch = repo
+            .head()
+            .expect("head")
+            .shorthand()
+            .expect("branch name")
+            .to_string();
+        repo.branch("other", &repo.find_commit(base).expect("base commit"), false)
+            .expect("create branch other");
+
+        write(dir.path(), "conflict.txt", "ours\n");
+        commit_all(&repo, "ours");
+
+        repo.set_head("refs/heads/other").expect("set head other");
+        let mut checkout = git2::build::CheckoutBuilder::new();
+        checkout.force();
+        repo.checkout_head(Some(&mut checkout))
+            .expect("checkout other");
+        write(dir.path(), "conflict.txt", "theirs\n");
+        let theirs = commit_all(&repo, "theirs");
+
+        repo.set_head(&format!("refs/heads/{main_branch}"))
+            .expect("set head main");
+        let mut checkout = git2::build::CheckoutBuilder::new();
+        checkout.force();
+        repo.checkout_head(Some(&mut checkout))
+            .expect("checkout main");
+
+        let annotated = repo.find_annotated_commit(theirs).expect("annotated");
+        let mut options = MergeOptions::new();
+        repo.merge(&[&annotated], Some(&mut options), None)
+            .expect("merge other");
+        let git_dir = repo.path().to_path_buf();
+        fs::write(git_dir.join("MERGE_HEAD"), format!("{theirs}\n")).expect("MERGE_HEAD");
+        fs::write(git_dir.join("MERGE_MSG"), "Merge branch 'other'\n").expect("MERGE_MSG");
+        dir
+    }
+
+    #[test]
+    fn offscreen_conflict_merge_shows_sync_bar_and_autoselects_conflict() {
+        let dir = repo_with_merge_conflict();
+        let mut app = GitGApp::default();
+        app.open_repo(dir.path()).unwrap();
+        let mut target = test_target();
+        let mut ctx = Context::new(Theme::dark());
+
+        wait_for(&mut ctx, &mut target, &mut app, |app| {
+            app.current()
+                .is_some_and(|session| session.snapshot.is_some() && session.meta.is_some())
+        });
+
+        {
+            let session = app.current().unwrap();
+            match pick_sync_bar(session) {
+                SyncBarState::Merge {
+                    source,
+                    target,
+                    conflicts,
+                } => {
+                    assert_eq!(source, "other");
+                    assert!(!target.is_empty());
+                    assert_eq!(conflicts, 1);
+                }
+                other => panic!("expected merge sync bar, got {other:?}"),
+            }
+        }
+        let conflict_path = PathBuf::from("conflict.txt");
+        assert_eq!(
+            app.view.current_object,
+            Some(CurrentObject::Change {
+                section: ListSection::Conflict,
+                path: conflict_path.clone(),
+            })
+        );
+
+        wait_for(&mut ctx, &mut target, &mut app, |app| {
+            app.current().is_some_and(|session| {
+                session.drawer_diff_key
+                    == Some(diff_key_for_change(
+                        ListSection::Conflict,
+                        &conflict_path,
+                    ))
+                    && session.drawer_diff.is_some()
+            })
+        });
+        {
+            let session = app.current().unwrap();
+            let diff = session.drawer_diff.as_ref().expect("conflict diff");
+            assert!(!diff.binary);
+            let markers = diff
+                .hunks
+                .iter()
+                .flat_map(|hunk| &hunk.lines)
+                .filter(|line| line.content.starts_with("======="))
+                .count();
+            assert!(markers >= 1);
+        }
+
+        ctx.frame(&mut target, &mut app);
+        app.view.diff_mode = DiffMode::Split;
+        ctx.frame(&mut target, &mut app);
+        app.view.diff_mode = DiffMode::Unified;
+
+        app.view.modal = Some(Modal::ForceWithLease {
+            remote_ahead: Some(2),
+        });
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        assert!(matches!(
+            app.view.modal,
+            Some(Modal::ForceWithLease {
+                remote_ahead: Some(2)
+            })
+        ));
+
+        for modal in [
+            Modal::FirstPush {
+                branch: "main".to_string(),
+                remote: "origin".to_string(),
+            },
+            Modal::AbortOp { rebasing: true },
+            Modal::ContinueBlocked {
+                conflicts: 1,
+                rebasing: false,
+            },
+        ] {
+            app.view.modal = Some(modal);
+            ctx.frame(&mut target, &mut app);
+        }
+        assert!(app.view.modal.is_some());
 
         for session in &app.repos {
             session.handle.shutdown();

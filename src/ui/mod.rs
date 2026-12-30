@@ -2,7 +2,9 @@ mod bar_b;
 mod diff_view;
 mod drawer;
 mod main_content;
+mod modal;
 mod sidebar;
+mod sync_bar;
 
 use cpui::{Style, Ui};
 
@@ -30,6 +32,8 @@ pub fn render(ui: &mut Ui<'_>, app: &mut GitGApp) {
                 main_content::render(ui, app);
             });
         });
+
+        modal::render(ui, app);
 
         if let Some((message, kind)) = toast {
             let (background, foreground) = match kind {

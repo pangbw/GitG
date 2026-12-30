@@ -1,0 +1,229 @@
+use cpui::{Rect, Ui};
+
+use crate::app::{
+    merge_sync_text, pick_sync_bar, rebase_sync_text, rejected_sync_text, sync_target,
+    Modal, RepoSession, SyncBarProgress, SyncBarState, ViewState,
+};
+use crate::git::types::SyncOp;
+
+pub const SYNC_BAR_HEIGHT: f32 = 32.0;
+const PROGRESS_BAR_WIDTH: f32 = 200.0;
+
+/// sync bar 委托回主内容应用状态的操作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncBarAction {
+    Continue,
+    Pull,
+    DismissReject,
+}
+
+fn conflict_status_text(conflicts: usize) -> String {
+    if conflicts > 0 {
+        format!("还有 {conflicts} 个冲突未解决")
+    } else {
+        "冲突已全部标记为已解决，可以继续".to_string()
+    }
+}
+
+fn render_progress(ui: &mut Ui<'_>, session: &RepoSession, progress: &SyncBarProgress) {
+    let theme = ui.theme();
+    let action_label = match progress.op {
+        Some(SyncOp::Fetch) => "抓取",
+        Some(SyncOp::Pull) => "拉取",
+        Some(SyncOp::Push) => "推送",
+        None => "同步",
+    };
+    let target = sync_target(session);
+    let percent = progress.percent.map(|value| value.min(100));
+    ui.row()
+        .w_fill()
+        .h(SYNC_BAR_HEIGHT)
+        .px(12.0)
+        .gap(8.0)
+        .items_center()
+        .overflow_hidden()
+        .bg(theme.surface.mix(theme.accent, 0.08))
+        .children(|ui| {
+            ui.spinner().size(12.0);
+            ui.text(action_label).text_sm().font_medium();
+            ui.text(format!("{target}")).text_sm().muted();
+            if let Some(stage) = &progress.stage {
+                ui.text(stage).text_sm().muted().truncate();
+            }
+            if let Some(done) = progress.done {
+                let count = match progress.total {
+                    Some(total) => format!("{done}/{total}"),
+                    None => format!("{done}"),
+                };
+                ui.text(count).text_sm().muted();
+            }
+            ui.spacer();
+            let track = theme.border;
+            let accent = theme.accent;
+            ui.canvas(PROGRESS_BAR_WIDTH, 4.0).paint(move |p| {
+                p.rounded(Rect::new(0.0, 0.0, PROGRESS_BAR_WIDTH, 4.0), 2.0, track);
+                match percent {
+                    Some(percent) => {
+                        let fill = PROGRESS_BAR_WIDTH * (percent as f32 / 100.0);
+                        if fill > 0.0 {
+                            p.rounded(Rect::new(0.0, 0.0, fill, 4.0), 2.0, accent);
+                        }
+                    }
+                    None => {
+                        let segment = PROGRESS_BAR_WIDTH * 0.3;
+                        p.rounded(
+                            Rect::new((PROGRESS_BAR_WIDTH - segment) / 2.0, 0.0, segment, 4.0),
+                            2.0,
+                            accent.alpha(0.65),
+                        );
+                    }
+                }
+            });
+            if let Some(percent) = percent {
+                ui.text(format!("{percent}%")).text_sm().muted();
+            }
+        });
+}
+
+fn render_op_bar(
+    ui: &mut Ui<'_>,
+    text: &str,
+    conflicts: usize,
+    rebasing: bool,
+    continue_label: &str,
+    view: &mut ViewState,
+    action: &mut Option<SyncBarAction>,
+) {
+    let theme = ui.theme();
+    let magenta = theme.danger.mix(theme.accent, 0.5);
+    ui.row()
+        .w_fill()
+        .h(SYNC_BAR_HEIGHT)
+        .px(12.0)
+        .gap(8.0)
+        .items_center()
+        .overflow_hidden()
+        .bg(magenta.alpha(0.16))
+        .children(|ui| {
+            ui.text(text).text_sm().font_medium().truncate().w_fill();
+            if ui.button(continue_label).small().primary().clicked() {
+                if conflicts > 0 {
+                    view.modal = Some(Modal::ContinueBlocked {
+                        conflicts,
+                        rebasing,
+                    });
+                } else {
+                    *action = Some(SyncBarAction::Continue);
+                }
+            }
+            if ui.button("中止").small().outline().clicked() {
+                view.modal = Some(Modal::AbortOp { rebasing });
+            }
+        });
+}
+
+fn render_rejected(
+    ui: &mut Ui<'_>,
+    branch: &str,
+    remote_ahead: Option<usize>,
+    view: &mut ViewState,
+    action: &mut Option<SyncBarAction>,
+) {
+    let theme = ui.theme();
+    let text = rejected_sync_text(branch, remote_ahead);
+    ui.row()
+        .w_fill()
+        .h(SYNC_BAR_HEIGHT)
+        .px(12.0)
+        .gap(8.0)
+        .items_center()
+        .overflow_hidden()
+        .bg(theme.warning.alpha(0.22))
+        .children(|ui| {
+            ui.text(text).text_sm().font_medium().truncate().w_fill();
+            if ui.button("先拉取").small().outline().clicked() {
+                *action = Some(SyncBarAction::Pull);
+            }
+            if ui
+                .button("强制推送（force-with-lease）…")
+                .small()
+                .danger()
+                .clicked()
+            {
+                view.modal = Some(Modal::ForceWithLease { remote_ahead });
+            }
+            if ui.button("×").small().ghost().clicked() {
+                *action = Some(SyncBarAction::DismissReject);
+            }
+        });
+}
+
+/// 在图层头部下方、提交列表上方渲染 sync bar。
+/// 返回一个需要在渲染后修改 session 的操作。
+pub fn render(
+    ui: &mut Ui<'_>,
+    session: &RepoSession,
+    view: &mut ViewState,
+) -> Option<SyncBarAction> {
+    let state = pick_sync_bar(session);
+    if matches!(state, SyncBarState::None) {
+        return None;
+    }
+    let mut action = None;
+    match state {
+        SyncBarState::None => {}
+        SyncBarState::Progress(progress) => {
+            render_progress(ui, session, &progress);
+        }
+        SyncBarState::Merge {
+            source,
+            target,
+            conflicts,
+        } => {
+            let text = merge_sync_text(&source, &target, conflicts);
+            render_op_bar(
+                ui,
+                &text,
+                conflicts,
+                false,
+                "继续合并",
+                view,
+                &mut action,
+            );
+        }
+        SyncBarState::Rebase {
+            source,
+            target,
+            step,
+            total,
+            conflicts,
+        } => {
+            let text = rebase_sync_text(&source, &target, step, total, conflicts);
+            render_op_bar(
+                ui,
+                &text,
+                conflicts,
+                true,
+                "继续变基",
+                view,
+                &mut action,
+            );
+        }
+        SyncBarState::OtherOp {
+            label,
+            conflicts,
+            rebasing,
+        } => {
+            let text = format!("{label} · {}", conflict_status_text(conflicts));
+            render_op_bar(ui, &text, conflicts, rebasing, "继续", view, &mut action);
+        }
+        SyncBarState::Rejected {
+            branch,
+            remote_ahead,
+        } => {
+            render_rejected(ui, &branch, remote_ahead, view, &mut action);
+        }
+    }
+    ui.separator();
+    action
+}

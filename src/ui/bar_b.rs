@@ -4,8 +4,8 @@ use std::time::Instant;
 use cpui::{FileDialog, IconName, Rect, Response, Style, Ui};
 
 use crate::app::{
-    choose_pull_strategy, index_indicator_state, GitGApp, IndexIndicatorState, RepoSession,
-    ViewState, INDEX_DONE_WINDOW,
+    choose_pull_strategy, index_indicator_state, push_entry, GitGApp, IndexIndicatorState, Modal,
+    PushEntry, RepoSession, ViewState, INDEX_DONE_WINDOW,
 };
 use crate::git::types::{
     HeadState, PullStrategy, RepoOpState, Snapshot, SyncOp, WorktreeInfo,
@@ -174,8 +174,19 @@ fn apply_action(app: &mut GitGApp, action: BarAction) {
             }
         }
         BarAction::SyncPush => {
-            if let Some(session) = app.current_mut() {
-                session.start_push();
+            let entry = match app.current() {
+                Some(session) => push_entry(session),
+                None => return,
+            };
+            match entry {
+                PushEntry::FirstPush { branch, remote } => {
+                    app.view.modal = Some(Modal::FirstPush { branch, remote });
+                }
+                PushEntry::PushNow => {
+                    if let Some(session) = app.current_mut() {
+                        session.start_push();
+                    }
+                }
             }
         }
     }
