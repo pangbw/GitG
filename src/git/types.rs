@@ -232,6 +232,20 @@ pub struct WorktreeInfo {
     pub path: PathBuf,
     pub is_current: bool,
     pub is_main: bool,
+    pub upstream: Option<String>,
+    pub ahead: Option<usize>,
+    pub behind: Option<usize>,
+    pub dirty_count: Option<usize>,
+    pub detached: bool,
+    pub head_oid: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoMeta {
+    pub op_state: RepoOpState,
+    pub worktrees: Vec<WorktreeInfo>,
+    pub branches: Vec<BranchInfo>,
+    pub capabilities: Capabilities,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

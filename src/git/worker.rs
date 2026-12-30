@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use super::engine::{GitEngine, GitError, GitErrorKind};
 use super::types::{
     CommitDetail, DiffArea, FileDiff, GraphRow, Job, JobState, PullStrategy, PushOptions,
-    PushOutcome, Snapshot, SyncProgress,
+    PushOutcome, RepoMeta, Snapshot, SyncProgress,
 };
 
 /// 写操作只有在此延迟之后才会以 `Job` 形式通知。
@@ -51,6 +51,10 @@ pub enum RepoEvent {
         oid: String,
         path: PathBuf,
         result: Result<FileDiff, GitError>,
+    },
+    Meta {
+        r#gen: u64,
+        result: Result<RepoMeta, GitError>,
     },
     OpFinished {
         id: u64,
@@ -107,6 +111,9 @@ enum Cmd {
         generation: u64,
         oid: String,
         path: PathBuf,
+    },
+    Meta {
+        generation: u64,
     },
     Stage {
         id: u64,
@@ -165,6 +172,7 @@ struct GenCounters {
     graph: Arc<AtomicU64>,
     commit_detail: Arc<AtomicU64>,
     commit_diff: Arc<AtomicU64>,
+    meta: Arc<AtomicU64>,
 }
 
 impl GenCounters {
@@ -175,6 +183,7 @@ impl GenCounters {
             graph: Arc::new(AtomicU64::new(0)),
             commit_detail: Arc::new(AtomicU64::new(0)),
             commit_diff: Arc::new(AtomicU64::new(0)),
+            meta: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -251,6 +260,12 @@ impl RepoHandle {
     pub fn commit_diff(&self, oid: String, path: PathBuf) -> u64 {
         let generation = GenCounters::next(&self.gens.commit_diff);
         self.send(Cmd::CommitDiff { generation, oid, path });
+        generation
+    }
+
+    pub fn meta(&self) -> u64 {
+        let generation = GenCounters::next(&self.gens.meta);
+        self.send(Cmd::Meta { generation });
         generation
     }
 
@@ -398,6 +413,9 @@ impl EventRx {
             }
             RepoEvent::CommitDiff { r#gen: event_gen, .. } => {
                 *event_gen != GenCounters::latest(&self.gens.commit_diff)
+            }
+            RepoEvent::Meta { r#gen: event_gen, .. } => {
+                *event_gen != GenCounters::latest(&self.gens.meta)
             }
             RepoEvent::OpFinished { .. }
             | RepoEvent::Job(_)
@@ -622,6 +640,28 @@ fn stale(generation: u64, latest: u64) -> bool {
     generation < latest
 }
 
+fn compute_meta<E: GitEngine>(engine: &mut E) -> Result<RepoMeta, GitError> {
+    let branches = engine.branches()?;
+    let worktrees = engine.worktrees()?;
+    let op_state = engine.op_state()?;
+    let capabilities = engine.capabilities();
+    Ok(RepoMeta {
+        op_state,
+        worktrees,
+        branches,
+        capabilities,
+    })
+}
+
+fn refresh_meta<E: GitEngine>(engine: &mut E, ctx: &WorkerCtx) {
+    let result = compute_meta(engine);
+    let generation = GenCounters::latest(&ctx.gens.meta);
+    ctx.emit(RepoEvent::Meta {
+        r#gen: generation,
+        result,
+    });
+}
+
 fn refresh_snapshot<E: GitEngine>(engine: &mut E, ctx: &WorkerCtx) {
     match engine.snapshot() {
         Ok(snapshot) => {
@@ -656,6 +696,7 @@ fn handle_write<E: GitEngine>(
     });
     if result.is_ok() {
         refresh_snapshot(engine, ctx);
+        refresh_meta(engine, ctx);
     }
 }
 
@@ -747,6 +788,19 @@ fn process_command<E: GitEngine>(
                 r#gen: generation,
                 oid,
                 path,
+                result,
+            });
+        }
+        Cmd::Meta { generation } => {
+            if stale(generation, GenCounters::latest(&ctx.gens.meta)) {
+                return;
+            }
+            let result = compute_meta(engine);
+            if stale(generation, GenCounters::latest(&ctx.gens.meta)) {
+                return;
+            }
+            ctx.emit(RepoEvent::Meta {
+                r#gen: generation,
                 result,
             });
         }
@@ -989,7 +1043,7 @@ mod tests {
     use super::*;
     use crate::git::types::{
         BranchInfo, Capabilities, CommitDetail, DiffArea, DiffLine, FileDiff, GraphRow, Hunk,
-        HeadState, RepoOpState, SyncOp, WorktreeInfo,
+        HeadState, RepoMeta, RepoOpState, SyncOp, WorktreeInfo,
     };
     use std::path::Path;
     use std::sync::atomic::AtomicUsize;
@@ -1480,5 +1534,63 @@ mod tests {
         })
         .unwrap();
         assert!(rx.try_recv().is_none());
+
+        let meta = RepoMeta {
+            op_state: RepoOpState::None,
+            worktrees: Vec::new(),
+            branches: Vec::new(),
+            capabilities: Capabilities::default(),
+        };
+        let meta_stale = GenCounters::next(&gens.meta);
+        let meta_fresh = GenCounters::next(&gens.meta);
+        tx.send(RepoEvent::Meta {
+            r#gen: meta_stale,
+            result: Ok(meta.clone()),
+        })
+        .unwrap();
+        tx.send(RepoEvent::Meta {
+            r#gen: meta_fresh,
+            result: Ok(meta),
+        })
+        .unwrap();
+        match rx.try_recv() {
+            Some(RepoEvent::Meta { r#gen: event_gen, .. }) => {
+                assert_eq!(event_gen, meta_fresh)
+            }
+            other => panic!("expected fresh meta, got {other:?}"),
+        }
+        assert!(rx.try_recv().is_none());
+    }
+
+    #[test]
+    fn meta_query_and_write_refresh_emit_meta_events() {
+        let (handle, rx) = spawn_repo_worker(FakeEngine::default());
+        let generation = handle.meta();
+        assert_eq!(generation, 1);
+        match recv_event(&rx) {
+            RepoEvent::Meta { r#gen, result } => {
+                assert_eq!(r#gen, 1);
+                assert!(result.is_ok());
+            }
+            other => panic!("expected meta event, got {other:?}"),
+        }
+
+        handle.stage(PathBuf::from("a.txt"));
+        let mut saw_snapshot = false;
+        let mut saw_meta = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !(saw_snapshot && saw_meta) {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(RepoEvent::Snapshot { .. }) => saw_snapshot = true,
+                Ok(RepoEvent::Meta { result, .. }) => {
+                    assert!(result.is_ok());
+                    saw_meta = true;
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(saw_snapshot && saw_meta);
+        handle.shutdown();
     }
 }

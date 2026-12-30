@@ -105,6 +105,34 @@ impl Git2Engine {
         head.shorthand().map(str::to_string)
     }
 
+    fn current_target_label(&self) -> String {
+        if let Some(branch) = self.current_branch_name() {
+            return branch;
+        }
+        match self.repo.head() {
+            Ok(head) => head
+                .target()
+                .map(|oid| format!("HEAD@{}", short_hash(&oid.to_string())))
+                .unwrap_or_else(|| "HEAD".to_string()),
+            Err(_) => "HEAD".to_string(),
+        }
+    }
+
+    fn main_worktree_path(&self) -> PathBuf {
+        let commondir = self.repo.commondir();
+        if let Some(workdir) = self.repo.workdir() {
+            if commondir.file_name().and_then(|name| name.to_str()) == Some(".git") {
+                if let Some(parent) = commondir.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        return parent.to_path_buf();
+                    }
+                }
+            }
+            return workdir.to_path_buf();
+        }
+        self.workdir.clone()
+    }
+
     fn ahead_behind_for(&self, branch: &str, local_oid: Oid) -> Option<(Option<usize>, Option<usize>)> {
         let local = self.repo.find_branch(branch, BranchType::Local).ok()?;
         let upstream = local.upstream().ok()?;
@@ -900,6 +928,40 @@ impl GitEngine for Git2Engine {
             });
         }
 
+        let unborn_branch = self.repo.head().err().and_then(|err| {
+            if matches!(err.code(), ErrorCode::UnbornBranch | ErrorCode::NotFound) {
+                self.repo
+                    .find_reference("HEAD")
+                    .ok()
+                    .and_then(|head| head.symbolic_target().map(str::to_string))
+                    .map(|target| {
+                        target
+                            .strip_prefix("refs/heads/")
+                            .unwrap_or(&target)
+                            .to_string()
+                    })
+            } else {
+                None
+            }
+        });
+        if let Some(name) = unborn_branch {
+            if !name.is_empty()
+                && !result
+                    .iter()
+                    .any(|branch| !branch.is_remote && branch.name == name)
+            {
+                result.push(BranchInfo {
+                    name,
+                    is_current: true,
+                    is_remote: false,
+                    upstream: None,
+                    ahead: None,
+                    behind: None,
+                    oid: String::new(),
+                });
+            }
+        }
+
         let remote_branches = self
             .repo
             .branches(Some(BranchType::Remote))
@@ -926,20 +988,33 @@ impl GitEngine for Git2Engine {
     }
 
     fn worktrees(&mut self) -> Result<Vec<WorktreeInfo>, GitError> {
-        let mut result = Vec::new();
-        let main_path = self.workdir.clone();
+        let main_path = self.main_worktree_path();
+        let current_norm = normalize_path(&self.workdir);
+        let main_norm = normalize_path(&main_path);
         let main_name = main_path
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("main")
             .to_string();
-        result.push(WorktreeInfo {
-            name: main_name,
-            branch: self.current_branch_name(),
-            path: main_path.clone(),
-            is_current: true,
-            is_main: true,
-        });
+
+        let mut result = Vec::new();
+        if main_norm == current_norm {
+            result.push(describe_worktree_repo(
+                &self.repo,
+                main_name,
+                main_path.clone(),
+                true,
+                true,
+            ));
+        } else {
+            let info = match Repository::open(&main_path) {
+                Ok(repo) => {
+                    describe_worktree_repo(&repo, main_name, main_path.clone(), false, true)
+                }
+                Err(_) => empty_worktree_info(main_name, main_path.clone(), false, true),
+            };
+            result.push(info);
+        }
 
         let names = match self.repo.worktrees() {
             Ok(names) => names,
@@ -955,24 +1030,22 @@ impl GitEngine for Git2Engine {
                 Err(_) => continue,
             };
             let path = worktree.path().to_path_buf();
-            if path == main_path {
+            let path_norm = normalize_path(&path);
+            if path_norm == main_norm {
                 continue;
             }
-            let branch = Repository::open(&path).ok().and_then(|repo| {
-                let head = repo.head().ok()?;
-                if repo.head_detached().unwrap_or(false) || !head.is_branch() {
-                    None
-                } else {
-                    head.shorthand().map(str::to_string)
+            let display_name = worktree.name().unwrap_or(name).to_string();
+            let is_current = path_norm == current_norm;
+            let opened = Repository::open_from_worktree(&worktree)
+                .ok()
+                .or_else(|| Repository::open(&path).ok());
+            let info = match opened {
+                Some(repo) => {
+                    describe_worktree_repo(&repo, display_name, path, is_current, false)
                 }
-            });
-            result.push(WorktreeInfo {
-                name: worktree.name().unwrap_or(name).to_string(),
-                branch,
-                is_current: path == self.workdir,
-                path,
-                is_main: false,
-            });
+                None => empty_worktree_info(display_name, path, is_current, false),
+            };
+            result.push(info);
         }
 
         Ok(result)
@@ -982,24 +1055,24 @@ impl GitEngine for Git2Engine {
         let git_dir = self.repo.path();
 
         if git_dir.join("MERGE_HEAD").is_file() {
-            let target = self.current_branch_name().unwrap_or_else(|| "HEAD".to_string());
             return Ok(RepoOpState::Merging {
                 source: merge_source(git_dir),
-                target,
+                target: self.current_target_label(),
             });
         }
 
         for dir_name in ["rebase-merge", "rebase-apply"] {
             let dir = git_dir.join(dir_name);
             if dir.is_dir() {
-                let source = read_trimmed(dir.join("head-name"))
+                let target = read_trimmed(dir.join("head-name"))
                     .map(|name| {
                         name.strip_prefix("refs/heads/")
                             .unwrap_or(&name)
                             .to_string()
                     })
-                    .unwrap_or_else(|| "HEAD".to_string());
-                let target = read_trimmed(dir.join("onto"))
+                    .or_else(|| self.current_branch_name())
+                    .unwrap_or_else(|| self.current_target_label());
+                let source = read_trimmed(dir.join("onto"))
                     .map(|oid| short_hash(&oid))
                     .unwrap_or_else(|| "HEAD".to_string());
                 return Ok(RepoOpState::Rebasing { source, target });
@@ -1067,11 +1140,9 @@ impl GitEngine for Git2Engine {
                 if line.is_empty() {
                     return None;
                 }
-                Some(
-                    line.strip_prefix("git version ")
-                        .unwrap_or(line)
-                        .to_string(),
-                )
+                let version = line.strip_prefix("git version ").unwrap_or(line);
+                let version = version.split_whitespace().next().unwrap_or(version);
+                Some(version.to_string())
             });
         Capabilities {
             git_cli_version,
@@ -1085,6 +1156,140 @@ enum ConflictSection {
     Normal,
     Ours,
     Theirs,
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn empty_worktree_info(
+    name: String,
+    path: PathBuf,
+    is_current: bool,
+    is_main: bool,
+) -> WorktreeInfo {
+    WorktreeInfo {
+        name,
+        branch: None,
+        path,
+        is_current,
+        is_main,
+        upstream: None,
+        ahead: None,
+        behind: None,
+        dirty_count: None,
+        detached: false,
+        head_oid: None,
+    }
+}
+
+fn describe_worktree_repo(
+    repo: &Repository,
+    name: String,
+    path: PathBuf,
+    is_current: bool,
+    is_main: bool,
+) -> WorktreeInfo {
+    let (branch, detached, head_oid) = worktree_head_info(repo);
+    let (upstream, ahead, behind) = if detached {
+        (None, None, None)
+    } else if let Some(branch_name) = branch.as_deref() {
+        match repo.find_branch(branch_name, BranchType::Local) {
+            Ok(local) => {
+                let local_oid = local.get().target();
+                match local.upstream() {
+                    Ok(upstream_branch) => {
+                        let upstream_name = upstream_branch
+                            .name()
+                            .ok()
+                            .flatten()
+                            .map(str::to_string);
+                        let upstream_oid = upstream_branch.get().target();
+                        let (ahead, behind) = match (local_oid, upstream_oid) {
+                            (Some(local_oid), Some(upstream_oid)) => {
+                                match repo.graph_ahead_behind(local_oid, upstream_oid) {
+                                    Ok((ahead, behind)) => (Some(ahead), Some(behind)),
+                                    Err(_) => (None, None),
+                                }
+                            }
+                            _ => (None, None),
+                        };
+                        (upstream_name, ahead, behind)
+                    }
+                    Err(_) => (None, None, None),
+                }
+            }
+            Err(_) => (None, None, None),
+        }
+    } else {
+        (None, None, None)
+    };
+    let dirty_count = count_worktree_statuses(repo);
+    WorktreeInfo {
+        name,
+        branch,
+        path,
+        is_current,
+        is_main,
+        upstream,
+        ahead,
+        behind,
+        dirty_count,
+        detached,
+        head_oid,
+    }
+}
+
+fn worktree_head_info(repo: &Repository) -> (Option<String>, bool, Option<String>) {
+    match repo.head() {
+        Ok(head) => {
+            let detached = repo.head_detached().unwrap_or(false) || !head.is_branch();
+            let head_oid = head.target().map(|oid| oid.to_string());
+            let branch = if detached {
+                None
+            } else {
+                head.shorthand().map(str::to_string)
+            };
+            (branch, detached, head_oid)
+        }
+        Err(_) => {
+            let branch = repo
+                .find_reference("HEAD")
+                .ok()
+                .and_then(|head| {
+                    head.symbolic_target().map(|target| {
+                        target
+                            .strip_prefix("refs/heads/")
+                            .unwrap_or(target)
+                            .to_string()
+                    })
+                });
+            (branch, false, None)
+        }
+    }
+}
+
+fn count_worktree_statuses(repo: &Repository) -> Option<usize> {
+    let mut opts = StatusOptions::new();
+    opts.include_untracked(true)
+        .recurse_untracked_dirs(true)
+        .include_ignored(false)
+        .renames_head_to_index(true)
+        .renames_index_to_workdir(true)
+        .include_unmodified(false)
+        .exclude_submodules(true);
+    let statuses = repo.statuses(Some(&mut opts)).ok()?;
+    let mut count = 0usize;
+    for entry in statuses.iter() {
+        let status = entry.status();
+        if status.contains(Status::CONFLICTED)
+            || staged_change(status, entry.head_to_index()).is_some()
+            || unstaged_change(status, entry.index_to_workdir()).is_some()
+        {
+            count += 1;
+        }
+    }
+    Some(count)
 }
 
 fn assign_lane(lanes: &mut Vec<Option<Oid>>, oid: Oid) -> usize {
@@ -1562,6 +1767,9 @@ fn short_hash(hash: &str) -> String {
 fn merge_source(git_dir: &Path) -> String {
     if let Some(message) = read_trimmed(git_dir.join("MERGE_MSG")) {
         if let Some(name) = quoted_name(&message) {
+            if name.len() >= 40 && name.chars().all(|character| character.is_ascii_hexdigit()) {
+                return short_hash(&name);
+            }
             return name;
         }
     }
@@ -1944,7 +2152,14 @@ mod tests {
         assert!(entry.unstaged.is_none());
 
         match engine.op_state().unwrap() {
-            RepoOpState::Merging { target, .. } => assert_eq!(target, main_branch),
+            RepoOpState::Merging { source, target } => {
+                assert_eq!(target, main_branch);
+                assert!(!source.is_empty());
+                assert!(
+                    source == "other"
+                        || source.chars().all(|character| character.is_ascii_hexdigit())
+                );
+            }
             other => panic!("expected merging state, got {other:?}"),
         }
 
@@ -2078,6 +2293,13 @@ mod tests {
 
         let capabilities = engine.capabilities();
         assert!(!capabilities.hooks_supported);
+        if let Some(version) = &capabilities.git_cli_version {
+            assert!(version
+                .chars()
+                .next()
+                .is_some_and(|character| character.is_ascii_digit()));
+            assert!(version.contains('.'));
+        }
     }
     #[test]
     fn stage_untracked_file_and_modification() {
@@ -2874,5 +3096,217 @@ mod tests {
             .commit_diff(&"0".repeat(40), Path::new("a.txt"))
             .unwrap_err();
         assert_eq!(bad_oid.kind, GitErrorKind::NotFound);
+    }
+    #[test]
+    fn branches_report_upstream_ahead_behind_and_unborn_branch() {
+        let (dir, repo) = init_repo();
+        write_file(dir.path(), "a.txt", "base\n");
+        let base = commit_all(&repo, "base");
+        let current = repo.head().unwrap().shorthand().unwrap().to_string();
+        repo.branch("feature", &repo.find_commit(base).unwrap(), false)
+            .unwrap();
+        repo.branch("side", &repo.find_commit(base).unwrap(), false)
+            .unwrap();
+        repo.reference(
+            &format!("refs/remotes/origin/{current}"),
+            base,
+            true,
+            "test",
+        )
+        .unwrap();
+        {
+            let mut config = repo.config().unwrap();
+            config.set_str("remote.origin.url", "file:///nonexistent").unwrap();
+            config
+                .set_str("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*")
+                .unwrap();
+            config
+                .set_str(&format!("branch.{current}.remote"), "origin")
+                .unwrap();
+            config
+                .set_str(
+                    &format!("branch.{current}.merge"),
+                    &format!("refs/heads/{current}"),
+                )
+                .unwrap();
+        }
+        write_file(dir.path(), "a.txt", "ahead\n");
+        let ahead_commit = commit_all(&repo, "ahead");
+
+        let mut engine = Git2Engine::open(dir.path()).unwrap();
+        let branches = engine.branches().unwrap();
+        let expected_upstream = format!("origin/{current}");
+        let main = branches
+            .iter()
+            .find(|branch| !branch.is_remote && branch.name == current)
+            .unwrap();
+        assert!(main.is_current);
+        assert_eq!(main.upstream.as_deref(), Some(expected_upstream.as_str()));
+        assert_eq!(main.ahead, Some(1));
+        assert_eq!(main.behind, Some(0));
+        assert_eq!(main.oid, ahead_commit.to_string());
+
+        for name in ["feature", "side"] {
+            let branch = branches
+                .iter()
+                .find(|branch| !branch.is_remote && branch.name == name)
+                .unwrap();
+            assert!(!branch.is_current);
+            assert!(branch.upstream.is_none());
+            assert!(branch.ahead.is_none());
+            assert!(branch.behind.is_none());
+            assert_eq!(branch.oid, base.to_string());
+        }
+        let remote = branches
+            .iter()
+            .find(|branch| branch.is_remote && branch.name == expected_upstream)
+            .unwrap();
+        assert!(remote.upstream.is_none());
+        assert!(remote.ahead.is_none());
+        assert!(remote.behind.is_none());
+
+        let (unborn_dir, _unborn_repo) = init_repo();
+        let mut unborn_engine = Git2Engine::open(unborn_dir.path()).unwrap();
+        let unborn_branches = unborn_engine.branches().unwrap();
+        let unborn = unborn_branches
+            .iter()
+            .find(|branch| !branch.is_remote && branch.is_current)
+            .expect("unborn current branch");
+        assert!(!unborn.name.is_empty());
+        assert_eq!(unborn.oid, "");
+        assert!(unborn.upstream.is_none());
+        assert!(unborn.ahead.is_none());
+        assert!(unborn.behind.is_none());
+    }
+
+    #[test]
+    fn worktrees_report_branch_status_and_dirty_counts() {
+        let (dir, repo) = init_repo();
+        write_file(dir.path(), "base.txt", "base\n");
+        let base = commit_all(&repo, "base");
+        let main_branch = repo.head().unwrap().shorthand().unwrap().to_string();
+        repo.branch("other", &repo.find_commit(base).unwrap(), false)
+            .unwrap();
+
+        let wt_parent = tempfile::tempdir().unwrap();
+        let wt_path = wt_parent.path().join("wt1");
+        let other_ref = repo.find_reference("refs/heads/other").unwrap();
+        let mut opts = git2::WorktreeAddOptions::new();
+        opts.reference(Some(&other_ref));
+        let worktree = repo.worktree("wt1", &wt_path, Some(&opts)).unwrap();
+        drop(worktree);
+
+        write_file(dir.path(), "base.txt", "changed\n");
+        fs::write(wt_path.join("untracked-wt.txt"), "x\n").unwrap();
+
+        let mut engine = Git2Engine::open(dir.path()).unwrap();
+        let worktrees = engine.worktrees().unwrap();
+        assert_eq!(worktrees.len(), 2);
+        let main = worktrees
+            .iter()
+            .find(|worktree| worktree.is_main)
+            .expect("main worktree");
+        assert!(main.is_current);
+        assert_eq!(normalize_path(&main.path), normalize_path(dir.path()));
+        assert_eq!(main.branch.as_deref(), Some(main_branch.as_str()));
+        assert_eq!(main.upstream, None);
+        assert_eq!(main.ahead, None);
+        assert_eq!(main.behind, None);
+        assert_eq!(main.dirty_count, Some(1));
+        assert!(!main.detached);
+        assert_eq!(main.head_oid, Some(base.to_string()));
+
+        let linked = worktrees
+            .iter()
+            .find(|worktree| !worktree.is_main)
+            .expect("linked worktree");
+        assert!(!linked.is_current);
+        assert_eq!(normalize_path(&linked.path), normalize_path(&wt_path));
+        assert_eq!(linked.name, "wt1");
+        assert_eq!(linked.branch.as_deref(), Some("other"));
+        assert_eq!(linked.upstream, None);
+        assert_eq!(linked.ahead, None);
+        assert_eq!(linked.behind, None);
+        assert_eq!(linked.dirty_count, Some(1));
+        assert!(!linked.detached);
+        assert_eq!(linked.head_oid, Some(base.to_string()));
+    }
+
+    #[test]
+    fn op_state_reads_rebase_files() {
+        let (dir, repo) = init_repo();
+        write_file(dir.path(), "a.txt", "base\n");
+        commit_all(&repo, "base");
+        let mut engine = Git2Engine::open(dir.path()).unwrap();
+        assert_eq!(engine.op_state().unwrap(), RepoOpState::None);
+
+        let rebase_dir = repo.path().join("rebase-merge");
+        fs::create_dir_all(&rebase_dir).unwrap();
+        fs::write(rebase_dir.join("head-name"), "refs/heads/feature\n").unwrap();
+        fs::write(
+            rebase_dir.join("onto"),
+            "1234567890abcdef1234567890abcdef12345678\n",
+        )
+        .unwrap();
+        match engine.op_state().unwrap() {
+            RepoOpState::Rebasing { source, target } => {
+                assert_eq!(source, "1234567");
+                assert_eq!(target, "feature");
+            }
+            other => panic!("expected rebasing state, got {other:?}"),
+        }
+        fs::remove_dir_all(&rebase_dir).unwrap();
+        assert_eq!(engine.op_state().unwrap(), RepoOpState::None);
+    }
+
+    #[test]
+    fn worker_meta_reports_worktrees_and_refreshes_after_write() {
+        let (dir, repo) = init_repo();
+        write_file(dir.path(), "a.txt", "one\n");
+        commit_all(&repo, "base");
+        write_file(dir.path(), "b.txt", "new\n");
+        let engine = Git2Engine::open(dir.path()).unwrap();
+        let (handle, rx) = spawn_repo_worker(engine);
+
+        let generation = handle.meta();
+        assert_eq!(generation, 1);
+        let meta = loop {
+            match rx.recv_timeout(Duration::from_secs(2)).expect("meta event") {
+                RepoEvent::Meta { r#gen, result } => {
+                    assert_eq!(r#gen, generation);
+                    break result.expect("meta result");
+                }
+                other => panic!("unexpected event before meta: {other:?}"),
+            }
+        };
+        assert!(!meta.worktrees.is_empty());
+        assert!(!meta.branches.is_empty());
+        assert!(matches!(meta.op_state, RepoOpState::None));
+        assert!(!meta.capabilities.hooks_supported);
+
+        handle.stage(PathBuf::from("b.txt"));
+        let mut saw_snapshot = false;
+        let mut saw_meta = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !(saw_snapshot && saw_meta) {
+            match rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(RepoEvent::Snapshot { .. }) => saw_snapshot = true,
+                Ok(RepoEvent::Meta { result, .. }) => {
+                    assert!(result.is_ok());
+                    saw_meta = true;
+                }
+                Ok(RepoEvent::OpFinished {
+                    op: OpKind::Stage,
+                    result,
+                    ..
+                }) => {
+                    assert_eq!(result, Ok(OpOutcome::Unit));
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(saw_snapshot && saw_meta);
+        handle.shutdown();
     }
 }
