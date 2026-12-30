@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use cpui::{Align, Color, IconName, Style, Theme, Ui};
+use cpui::{Align, Color, IconName, Rect, Sizing, Style, Theme, Ui};
 
 use crate::app::DiffMode;
 use crate::git::types::{DiffArea, DiffLine, DiffLineKind, EntryKind, FileDiff, Hunk};
@@ -9,6 +9,304 @@ const LINE_NUMBER_WIDTH: f32 = 46.0;
 const MARKER_WIDTH: f32 = 22.0;
 const SPLIT_LINE_NUMBER_WIDTH: f32 = 40.0;
 const SPLIT_MIN_CODE_WIDTH: f32 = 160.0;
+const OVERVIEW_WIDTH: f32 = 5.0;
+/// 行数少于该阈值的 diff 不显示变更概览条。
+pub const OVERVIEW_MIN_LINES: usize = 30;
+
+/// 行中已变更 token 的字节范围。
+pub type ByteSpans = Vec<(usize, usize)>;
+
+/// diff 概览条中的一个彩色片段。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OverviewSegment {
+    /// 在整个 diff 中的归一化起点（0..1）。
+    pub start: f32,
+    /// 在整个 diff 中的归一化高度（0..1）。
+    pub height: f32,
+    pub kind: DiffLineKind,
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+/// 将文本拆分为单词、空白与标点 token，并附带字节范围。
+fn tokenize_words(text: &str) -> Vec<(usize, usize)> {
+    let mut tokens = Vec::new();
+    let mut chars = text.char_indices().peekable();
+    while let Some((start, ch)) = chars.next() {
+        let mut end = start + ch.len_utf8();
+        let word = is_word_char(ch);
+        let whitespace = ch.is_whitespace();
+        if word || whitespace {
+            while let Some(&(next_start, next_ch)) = chars.peek() {
+                if next_start != end {
+                    break;
+                }
+                let same = if word {
+                    is_word_char(next_ch)
+                } else {
+                    next_ch.is_whitespace()
+                };
+                if !same {
+                    break;
+                }
+                end = next_start + next_ch.len_utf8();
+                chars.next();
+            }
+        }
+        tokens.push((start, end));
+    }
+    tokens
+}
+
+fn token_eq(old: &str, old_token: (usize, usize), new: &str, new_token: (usize, usize)) -> bool {
+    old.get(old_token.0..old_token.1) == new.get(new_token.0..new_token.1)
+}
+
+fn merge_spans(spans: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for &(start, end) in spans {
+        if start >= end {
+            continue;
+        }
+        if let Some(last) = merged.last_mut()
+            && start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        merged.push((start, end));
+    }
+    merged
+}
+
+/// 两行之间的词级 diff：在 `old` 和 `new` 中发生变化的字节区间。
+///
+/// 文本被分词为单词、连续空白和标点。公共前缀/后缀
+/// token 会被裁剪，中间部分用 LCS 匹配，使重排的单词不会
+/// 导致高亮扩散。字节范围可直接用于对输入字符串进行切片。
+pub fn word_diff_spans(old: &str, new: &str) -> (ByteSpans, ByteSpans) {
+    let old_tokens = tokenize_words(old);
+    let new_tokens = tokenize_words(new);
+
+    let mut prefix = 0usize;
+    while prefix < old_tokens.len()
+        && prefix < new_tokens.len()
+        && token_eq(old, old_tokens[prefix], new, new_tokens[prefix])
+    {
+        prefix += 1;
+    }
+    let mut old_end = old_tokens.len();
+    let mut new_end = new_tokens.len();
+    while old_end > prefix
+        && new_end > prefix
+        && token_eq(old, old_tokens[old_end - 1], new, new_tokens[new_end - 1])
+    {
+        old_end -= 1;
+        new_end -= 1;
+    }
+
+    let old_mid = &old_tokens[prefix..old_end];
+    let new_mid = &new_tokens[prefix..new_end];
+    let mut old_changed: Vec<(usize, usize)> = Vec::new();
+    let mut new_changed: Vec<(usize, usize)> = Vec::new();
+
+    if old_mid.len().saturating_mul(new_mid.len()) > 1_000_000 {
+        old_changed.extend_from_slice(old_mid);
+        new_changed.extend_from_slice(new_mid);
+    } else if !old_mid.is_empty() && !new_mid.is_empty() {
+        let cols = new_mid.len() + 1;
+        let mut dp = vec![0u32; (old_mid.len() + 1) * cols];
+        for i in (0..old_mid.len()).rev() {
+            for j in (0..new_mid.len()).rev() {
+                let value = if token_eq(old, old_mid[i], new, new_mid[j]) {
+                    dp[(i + 1) * cols + (j + 1)] + 1
+                } else {
+                    dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
+                };
+                dp[i * cols + j] = value;
+            }
+        }
+        let mut old_matched = vec![false; old_mid.len()];
+        let mut new_matched = vec![false; new_mid.len()];
+        let mut i = 0usize;
+        let mut j = 0usize;
+        while i < old_mid.len() && j < new_mid.len() {
+            if token_eq(old, old_mid[i], new, new_mid[j]) {
+                old_matched[i] = true;
+                new_matched[j] = true;
+                i += 1;
+                j += 1;
+            } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+        for (index, token) in old_mid.iter().enumerate() {
+            if !old_matched[index] {
+                old_changed.push(*token);
+            }
+        }
+        for (index, token) in new_mid.iter().enumerate() {
+            if !new_matched[index] {
+                new_changed.push(*token);
+            }
+        }
+    } else {
+        old_changed.extend_from_slice(old_mid);
+        new_changed.extend_from_slice(new_mid);
+    }
+
+    (merge_spans(&old_changed), merge_spans(&new_changed))
+}
+
+/// diff 概览条的片段；diff 短于阈值时为空。
+pub fn overview_segments(diff: &FileDiff) -> Vec<OverviewSegment> {
+    let total: usize = diff.hunks.iter().map(|hunk| hunk.lines.len()).sum();
+    if total < OVERVIEW_MIN_LINES {
+        return Vec::new();
+    }
+    let mut segments = Vec::new();
+    let mut index = 0usize;
+    for hunk in &diff.hunks {
+        for line in &hunk.lines {
+            if matches!(line.kind, DiffLineKind::Add | DiffLineKind::Del) {
+                segments.push(OverviewSegment {
+                    start: index as f32 / total as f32,
+                    height: 1.0 / total as f32,
+                    kind: line.kind,
+                });
+            }
+            index += 1;
+        }
+    }
+    segments
+}
+
+fn spans_to_runs<'a>(text: &'a str, spans: &[(usize, usize)]) -> Vec<(bool, &'a str)> {
+    let mut runs = Vec::new();
+    let mut cursor = 0usize;
+    for &(start, end) in spans {
+        if start < cursor || end <= start || end > text.len() {
+            continue;
+        }
+        if !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+            continue;
+        }
+        if start > cursor {
+            runs.push((false, &text[cursor..start]));
+        }
+        runs.push((true, &text[start..end]));
+        cursor = end;
+    }
+    if cursor < text.len() {
+        runs.push((false, &text[cursor..]));
+    }
+    runs
+}
+
+fn word_highlight_color(kind: DiffLineKind, theme: &Theme) -> Color {
+    match kind {
+        DiffLineKind::Del => theme.danger.alpha(0.38),
+        DiffLineKind::Add => theme.success.alpha(0.38),
+        DiffLineKind::Context => theme.muted,
+    }
+}
+
+fn render_code_line(
+    ui: &mut Ui<'_>,
+    content: &str,
+    spans: &[(usize, usize)],
+    highlight: Color,
+    width: Option<f32>,
+) {
+    let runs = spans_to_runs(content, spans);
+    let mut element = ui.rich_text::<()>(|t| {
+        if runs.is_empty() {
+            t.text("").mono();
+        } else {
+            for (changed, text) in &runs {
+                let run = t.text(*text).mono();
+                if *changed {
+                    run.bg(highlight);
+                }
+            }
+        }
+    });
+    if let Some(width) = width {
+        element = element.w(width);
+    } else {
+        element = element.w_fill();
+    }
+    element.truncate();
+}
+
+fn unified_line_spans(hunk: &Hunk) -> Vec<Option<Vec<(usize, usize)>>> {
+    let mut result = vec![None; hunk.lines.len()];
+    let mut index = 0usize;
+    while index < hunk.lines.len() {
+        match hunk.lines[index].kind {
+            DiffLineKind::Context => index += 1,
+            DiffLineKind::Del | DiffLineKind::Add => {
+                let mut deletions: Vec<(usize, &DiffLine)> = Vec::new();
+                let mut additions: Vec<(usize, &DiffLine)> = Vec::new();
+                while index < hunk.lines.len() {
+                    match hunk.lines[index].kind {
+                        DiffLineKind::Del => {
+                            deletions.push((index, &hunk.lines[index]));
+                            index += 1;
+                        }
+                        DiffLineKind::Add => {
+                            additions.push((index, &hunk.lines[index]));
+                            index += 1;
+                        }
+                        DiffLineKind::Context => break,
+                    }
+                }
+                let count = deletions.len().max(additions.len());
+                for pair in 0..count {
+                    if let (Some((del_index, del)), Some((add_index, add))) =
+                        (deletions.get(pair), additions.get(pair))
+                    {
+                        let (old_spans, new_spans) =
+                            word_diff_spans(&del.content, &add.content);
+                        result[*del_index] = Some(old_spans);
+                        result[*add_index] = Some(new_spans);
+                    }
+                }
+            }
+        }
+    }
+    result
+}
+
+fn render_overview(ui: &mut Ui<'_>, segments: &[OverviewSegment], theme: &Theme) {
+    let add = theme.success;
+    let del = theme.danger;
+    let track = theme.border.alpha(0.5);
+    let segments = segments.to_vec();
+    ui.canvas(OVERVIEW_WIDTH, Sizing::FILL).paint(move |p| {
+        let (width, height) = p.size();
+        if height <= 0.0 {
+            return;
+        }
+        p.rect(Rect::new(0.0, 0.0, width, height), track);
+        for segment in &segments {
+            let y = segment.start * height;
+            let segment_height = (segment.height * height).max(1.5).min(height - y);
+            if segment_height <= 0.0 {
+                continue;
+            }
+            let color = match segment.kind {
+                DiffLineKind::Add => add,
+                DiffLineKind::Del => del,
+                DiffLineKind::Context => continue,
+            };
+            p.rect(Rect::new(0.0, y, width, segment_height), color);
+        }
+    });
+}
 
 /// 并排 diff 视图中的一行配对行。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,6 +453,7 @@ fn render_stats(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_header(
     ui: &mut Ui<'_>,
     path: &Path,
@@ -235,6 +534,7 @@ fn render_unified(ui: &mut Ui<'_>, diff: &FileDiff) {
     let viewport = ui.available_width();
     ui.scroll().both_axes().fill().children(|ui| {
         for hunk in &diff.hunks {
+            let highlights = unified_line_spans(hunk);
             ui.container(
                 Style::row()
                     .min_w(viewport)
@@ -251,7 +551,7 @@ fn render_unified(ui: &mut Ui<'_>, diff: &FileDiff) {
                     .truncate();
             });
 
-            for line in &hunk.lines {
+            for (line_index, line) in hunk.lines.iter().enumerate() {
                 let marker_line = is_conflict_marker(line);
                 let (background, marker, marker_color) = match line.kind {
                     DiffLineKind::Add => (theme.success.alpha(0.14), "+", theme.success),
@@ -261,6 +561,10 @@ fn render_unified(ui: &mut Ui<'_>, diff: &FileDiff) {
                     }
                     DiffLineKind::Context => (theme.background, " ", theme.muted_foreground),
                 };
+                let spans = highlights
+                    .get(line_index)
+                    .and_then(|entry| entry.as_deref())
+                    .unwrap_or(&[]);
                 ui.row()
                     .min_w(viewport)
                     .min_h(20.0)
@@ -295,7 +599,13 @@ fn render_unified(ui: &mut Ui<'_>, diff: &FileDiff) {
                         if marker_line {
                             ui.text(&line.content).mono().font_bold().truncate();
                         } else {
-                            ui.text(&line.content).mono().truncate();
+                            render_code_line(
+                                ui,
+                                &line.content,
+                                spans,
+                                word_highlight_color(line.kind, &theme),
+                                None,
+                            );
                         }
                     });
             }
@@ -379,6 +689,23 @@ fn render_split(ui: &mut Ui<'_>, diff: &FileDiff) {
                     continue;
                 }
 
+                let paired_spans = match (row.left, row.right) {
+                    (Some(left), Some(right))
+                        if left.kind == DiffLineKind::Del && right.kind == DiffLineKind::Add =>
+                    {
+                        Some(word_diff_spans(&left.content, &right.content))
+                    }
+                    _ => None,
+                };
+                let left_spans = paired_spans
+                    .as_ref()
+                    .map(|(old, _)| old.as_slice())
+                    .unwrap_or(&[]);
+                let right_spans = paired_spans
+                    .as_ref()
+                    .map(|(_, new)| new.as_slice())
+                    .unwrap_or(&[]);
+
                 let left_bg = match row.left.map(|line| line.kind) {
                     Some(DiffLineKind::Del) => theme.danger.alpha(0.14),
                     _ => theme.background,
@@ -419,10 +746,13 @@ fn render_split(ui: &mut Ui<'_>, diff: &FileDiff) {
                     )
                     .children(|ui| {
                         if let Some(line) = row.left {
-                            ui.text(&line.content)
-                                .mono()
-                                .truncate()
-                                .w((left_width - 8.0).max(0.0));
+                            render_code_line(
+                                ui,
+                                &line.content,
+                                left_spans,
+                                word_highlight_color(DiffLineKind::Del, &theme),
+                                Some((left_width - 8.0).max(0.0)),
+                            );
                         }
                     });
                     ui.container(
@@ -455,10 +785,13 @@ fn render_split(ui: &mut Ui<'_>, diff: &FileDiff) {
                     )
                     .children(|ui| {
                         if let Some(line) = row.right {
-                            ui.text(&line.content)
-                                .mono()
-                                .truncate()
-                                .w((right_width - 8.0).max(0.0));
+                            render_code_line(
+                                ui,
+                                &line.content,
+                                right_spans,
+                                word_highlight_color(DiffLineKind::Add, &theme),
+                                Some((right_width - 8.0).max(0.0)),
+                            );
                         }
                     });
                 });
@@ -532,10 +865,16 @@ pub fn render(
                     ui.text(message).text_sm().muted();
                 });
         } else {
-            match *mode {
-                DiffMode::Unified => render_unified(ui, diff),
-                DiffMode::Split => render_split(ui, diff),
-            }
+            let segments = overview_segments(diff);
+            ui.row().w_fill().h_fill().children(|ui| {
+                match *mode {
+                    DiffMode::Unified => render_unified(ui, diff),
+                    DiffMode::Split => render_split(ui, diff),
+                }
+                if !segments.is_empty() {
+                    render_overview(ui, &segments, &theme);
+                }
+            });
         }
     } else {
         ui.column()
@@ -670,5 +1009,121 @@ mod tests {
             hunks: vec![conflict],
         };
         assert_eq!(conflict_count(&diff), 1);
+    }
+
+    #[test]
+    fn word_diff_spans_handles_empty_and_pure_add_del() {
+        assert_eq!(word_diff_spans("", ""), (Vec::new(), Vec::new()));
+        assert_eq!(word_diff_spans("", "added"), (Vec::new(), vec![(0, 5)]));
+        assert_eq!(word_diff_spans("removed", ""), (vec![(0, 7)], Vec::new()));
+        assert_eq!(
+            word_diff_spans("same line", "same line"),
+            (Vec::new(), Vec::new())
+        );
+        // CJK 保留为单词 token；末尾的标点属于变更。
+        assert_eq!(
+            word_diff_spans("你好，世界", "你好，世界！"),
+            (Vec::new(), vec![(15, 18)])
+        );
+    }
+
+    #[test]
+    fn word_diff_spans_marks_changed_words_and_multiple_spots() {
+        assert_eq!(
+            word_diff_spans("hello world", "hello rust"),
+            (vec![(6, 11)], vec![(6, 10)])
+        );
+        assert_eq!(
+            word_diff_spans("alpha beta gamma", "alpha BETA gamma delta"),
+            (vec![(6, 10)], vec![(6, 10), (16, 22)])
+        );
+        assert_eq!(
+            word_diff_spans("fn main() {", "fn run() {"),
+            (vec![(3, 7)], vec![(3, 6)])
+        );
+    }
+
+    #[test]
+    fn overview_segments_hide_short_diffs_and_map_long_diff_positions() {
+        let short = FileDiff {
+            old_path: None,
+            binary: false,
+            truncated: false,
+            additions: 1,
+            deletions: 1,
+            hunks: vec![hunk(vec![
+                line(DiffLineKind::Del, Some(1), None, "old"),
+                line(DiffLineKind::Add, None, Some(1), "new"),
+            ])],
+        };
+        assert!(overview_segments(&short).is_empty());
+
+        let mut lines = Vec::new();
+        for index in 0..10 {
+            lines.push(line(
+                DiffLineKind::Context,
+                Some(index),
+                Some(index),
+                "context",
+            ));
+        }
+        for index in 0..5 {
+            lines.push(line(DiffLineKind::Del, Some(20 + index), None, "del"));
+        }
+        for index in 0..5 {
+            lines.push(line(DiffLineKind::Add, None, Some(20 + index), "add"));
+        }
+        for index in 0..20 {
+            lines.push(line(
+                DiffLineKind::Context,
+                Some(30 + index),
+                Some(30 + index),
+                "context",
+            ));
+        }
+        let diff = FileDiff {
+            old_path: None,
+            binary: false,
+            truncated: false,
+            additions: 5,
+            deletions: 5,
+            hunks: vec![hunk(lines)],
+        };
+        let segments = overview_segments(&diff);
+        assert_eq!(segments.len(), 10);
+        assert!(segments[0].kind == DiffLineKind::Del);
+        assert!(segments[4].kind == DiffLineKind::Del);
+        assert!(segments[5].kind == DiffLineKind::Add);
+        assert!(segments[9].kind == DiffLineKind::Add);
+        assert!((segments[0].start - 10.0 / 40.0).abs() < 1e-6);
+        assert!((segments[0].height - 1.0 / 40.0).abs() < 1e-6);
+        assert!((segments[5].start - 15.0 / 40.0).abs() < 1e-6);
+        for pair in segments.windows(2) {
+            assert!(pair[0].start < pair[1].start);
+        }
+
+        // 恰好等于阈值时显示；低于阈值时隐藏。
+        let mut threshold_lines: Vec<DiffLine> = (0..29)
+            .map(|index| line(DiffLineKind::Context, Some(index), Some(index), "ctx"))
+            .collect();
+        let below = FileDiff {
+            old_path: None,
+            binary: false,
+            truncated: false,
+            additions: 0,
+            deletions: 0,
+            hunks: vec![hunk(threshold_lines.clone())],
+        };
+        assert!(overview_segments(&below).is_empty());
+        threshold_lines.push(line(DiffLineKind::Add, None, Some(1), "new"));
+        let at_threshold = FileDiff {
+            old_path: None,
+            binary: false,
+            truncated: false,
+            additions: 1,
+            deletions: 0,
+            hunks: vec![hunk(threshold_lines)],
+        };
+        assert_eq!(overview_segments(&at_threshold).len(), 1);
     }
 }

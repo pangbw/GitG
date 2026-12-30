@@ -84,6 +84,14 @@ fn commit_all_with_oid(repo: &Repository, message: &str) -> Oid {
     .expect("commit")
 }
 
+/// 包含一个已提交文件且工作区干净的临时仓库。
+pub fn repo_clean() -> TempDir {
+    let (dir, repo) = init_repo();
+    write_file(dir.path(), "tracked.txt", "one\n");
+    commit_all(&repo, "base");
+    dir
+}
+
 /// 包含一个已提交文件且该文件有未暂存修改的临时仓库。
 pub fn repo_with_unstaged_change() -> TempDir {
     let (dir, repo) = init_repo();

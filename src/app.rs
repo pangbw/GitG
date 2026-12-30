@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use cpui::{App, Key, Shortcut, Ui};
+use cpui::{App, Appearance, Key, Shortcut, Theme, Ui};
 
 use crate::git::types::{
     CommitDetail, DiffArea, EntryKind, FileDiff, GraphRow, HeadState, Job, JobState, PullStrategy,
@@ -104,6 +104,50 @@ pub enum DiffMode {
     #[default]
     Unified,
     Split,
+}
+
+/// 两个内置配色主题。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThemeMode {
+    /// 夜航：深色外观。
+    #[default]
+    Night,
+    /// 晴昼：浅色外观。
+    Day,
+}
+
+impl ThemeMode {
+    /// 在夜航与晴昼之间切换。
+    pub fn toggled(self) -> Self {
+        match self {
+            ThemeMode::Night => ThemeMode::Day,
+            ThemeMode::Day => ThemeMode::Night,
+        }
+    }
+
+    /// 此模式对应的 CPUI 外观。
+    pub fn appearance(self) -> Appearance {
+        match self {
+            ThemeMode::Night => Appearance::Dark,
+            ThemeMode::Day => Appearance::Light,
+        }
+    }
+
+    /// 显示当前模式的小切换按钮标签。
+    pub fn icon(self) -> &'static str {
+        match self {
+            ThemeMode::Night => "☾",
+            ThemeMode::Day => "☀",
+        }
+    }
+
+    /// 描述切换按钮所执行操作的 tooltip。
+    pub fn toggle_tooltip(self) -> &'static str {
+        match self {
+            ThemeMode::Night => "切换到晴昼（浅色）",
+            ThemeMode::Day => "切换到夜航（深色）",
+        }
+    }
 }
 
 /// 标识抽屉当前期望显示的 diff。
@@ -220,6 +264,14 @@ impl RepoSession {
 
     pub fn request_meta(&mut self) {
         self.pending_meta = Some(self.handle.meta());
+    }
+
+    /// 显式手动刷新：snapshot、metadata 以及图的第一页。
+    pub fn refresh(&mut self) {
+        self.graph_loading = true;
+        self.request_snapshot();
+        self.request_meta();
+        self.handle.graph(GRAPH_LIMIT, 0);
     }
 
     pub fn start_fetch(&mut self) {
@@ -366,11 +418,10 @@ pub enum PushEntry {
 
 /// 从 snapshot head 获取当前分支名，回退到仓库 metadata。
 pub fn current_branch_name(session: &RepoSession) -> Option<String> {
-    if let Some(snapshot) = session.snapshot.as_ref() {
-        if let HeadState::Normal { branch, .. } = &snapshot.head {
+    if let Some(snapshot) = session.snapshot.as_ref()
+        && let HeadState::Normal { branch, .. } = &snapshot.head {
             return Some(branch.clone());
         }
-    }
     if let Some(meta) = &session.meta {
         if let Some(branch) = meta
             .branches
@@ -383,11 +434,9 @@ pub fn current_branch_name(session: &RepoSession) -> Option<String> {
             .worktrees
             .iter()
             .find(|worktree| worktree.is_current || worktree.path == session.path)
-        {
-            if let Some(branch) = worktree.branch.as_deref().filter(|name| !name.is_empty()) {
+            && let Some(branch) = worktree.branch.as_deref().filter(|name| !name.is_empty()) {
                 return Some(branch.to_string());
             }
-        }
     }
     None
 }
@@ -399,8 +448,7 @@ pub fn current_upstream(session: &RepoSession) -> Option<String> {
         .worktrees
         .iter()
         .find(|worktree| worktree.is_current || worktree.path == session.path)
-    {
-        if let Some(upstream) = worktree
+        && let Some(upstream) = worktree
             .upstream
             .as_deref()
             .map(str::trim)
@@ -408,13 +456,11 @@ pub fn current_upstream(session: &RepoSession) -> Option<String> {
         {
             return Some(upstream.to_string());
         }
-    }
     if let Some(branch) = meta
         .branches
         .iter()
         .find(|branch| branch.is_current && !branch.is_remote)
-    {
-        if let Some(upstream) = branch
+        && let Some(upstream) = branch
             .upstream
             .as_deref()
             .map(str::trim)
@@ -422,7 +468,6 @@ pub fn current_upstream(session: &RepoSession) -> Option<String> {
         {
             return Some(upstream.to_string());
         }
-    }
     None
 }
 
@@ -601,6 +646,34 @@ pub fn push_entry(session: &RepoSession) -> PushEntry {
         }
     } else {
         PushEntry::PushNow
+    }
+}
+
+/// 非空侧边栏分区标题提供的批量操作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BulkAction {
+    StageAll,
+    UnstageAll,
+}
+
+impl BulkAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            BulkAction::StageAll => "全部暂存",
+            BulkAction::UnstageAll => "全部取消",
+        }
+    }
+}
+
+/// 分区的批量标题按钮：仅对至少有一行的 staged/unstaged 显示。
+pub fn section_bulk_action(section: ListSection, count: usize) -> Option<BulkAction> {
+    if count == 0 {
+        return None;
+    }
+    match section {
+        ListSection::Staged => Some(BulkAction::UnstageAll),
+        ListSection::Unstaged => Some(BulkAction::StageAll),
+        ListSection::Conflict => None,
     }
 }
 
@@ -818,6 +891,8 @@ pub struct ViewState {
     pub badge_menu: Option<BadgeMenuState>,
     /// 上一帧指针悬停的仓库标签页。
     pub hover_repo_tab: Option<usize>,
+    /// 当前活动配色主题。
+    pub theme: ThemeMode,
 }
 
 impl Default for ViewState {
@@ -840,10 +915,12 @@ impl Default for ViewState {
             modal: None,
             badge_menu: None,
             hover_repo_tab: None,
+            theme: ThemeMode::Night,
         }
     }
 }
 
+#[derive(Default)]
 pub struct GitGApp {
     pub repos: Vec<RepoSession>,
     pub active: usize,
@@ -851,28 +928,19 @@ pub struct GitGApp {
     pub recent: Vec<PathBuf>,
     pub recent_path: Option<PathBuf>,
     pub last_focused: Option<bool>,
-}
-
-impl Default for GitGApp {
-    fn default() -> Self {
-        Self {
-            repos: Vec::new(),
-            active: 0,
-            view: ViewState::default(),
-            recent: Vec::new(),
-            recent_path: None,
-            last_focused: None,
-        }
-    }
+    /// 上次推送给 CPUI 的主题，以便仅在变化时应用。
+    pub applied_theme: Option<ThemeMode>,
 }
 
 impl GitGApp {
     /// 打开作为第一个 CLI 参数传入的仓库（如果有）。
     pub fn from_args() -> Self {
         let recent_path = crate::recent::recent_file_path();
-        let mut app = Self::default();
-        app.recent = crate::recent::load_recent(&recent_path);
-        app.recent_path = Some(recent_path);
+        let mut app = Self {
+            recent: crate::recent::load_recent(&recent_path),
+            recent_path: Some(recent_path),
+            ..Self::default()
+        };
         if let Some(argument) = std::env::args().nth(1) {
             let path = PathBuf::from(argument);
             if let Err(err) = app.open_repo(&path) {
@@ -964,11 +1032,10 @@ impl GitGApp {
 
     /// 从最近列表中移除路径（并持久化该变更）。
     pub fn remove_recent(&mut self, path: &Path) {
-        if crate::recent::remove_recent(&mut self.recent, path) {
-            if let Some(file) = &self.recent_path {
+        if crate::recent::remove_recent(&mut self.recent, path)
+            && let Some(file) = &self.recent_path {
                 let _ = crate::recent::save_recent(file, &self.recent);
             }
-        }
     }
 
     /// 关闭位于 `index` 的仓库会话，并关闭其 worker。
@@ -989,12 +1056,20 @@ impl GitGApp {
             self.active -= 1;
         } else if was_active {
             self.active = self.active.min(self.repos.len() - 1);
-            if let Some(session) = self.repos.get_mut(self.active) {
-                if !session.worker_dead && session.pending_meta.is_none() && !session.syncing {
+            if let Some(session) = self.repos.get_mut(self.active)
+                && !session.worker_dead && session.pending_meta.is_none() && !session.syncing {
                     session.request_snapshot();
                     session.request_meta();
                 }
-            }
+        }
+    }
+
+    /// 当选中的主题变化时将其应用到 CPUI。
+    fn apply_theme(&mut self, ui: &mut Ui<'_>) {
+        if self.applied_theme != Some(self.view.theme) {
+            ui.set_themes(Theme::light(), Theme::dark());
+            ui.set_appearance(self.view.theme.appearance());
+            self.applied_theme = Some(self.view.theme);
         }
     }
 
@@ -1143,15 +1218,14 @@ impl GitGApp {
                                 .unwrap_or_default();
                             repair_view_rows(view, &rows);
                             repair_current_object(view, &rows);
-                            if view.current_object.is_none() {
-                                if let HeadState::Normal { oid, .. } = &head_state {
+                            if view.current_object.is_none()
+                                && let HeadState::Normal { oid, .. } = &head_state {
                                     view.current_object = Some(CurrentObject::Commit {
                                         oid: oid.clone(),
                                     });
                                 }
-                            }
-                            if let Some(first_conflict) = conflict_paths.first() {
-                                if !session.conflict_autoselect_done {
+                            if let Some(first_conflict) = conflict_paths.first()
+                                && !session.conflict_autoselect_done {
                                     let eligible = matches!(
                                         view.current_object,
                                         None | Some(CurrentObject::Commit { .. })
@@ -1169,7 +1243,6 @@ impl GitGApp {
                                     }
                                     session.conflict_autoselect_done = true;
                                 }
-                            }
                         }
                         if head_changed {
                             if is_active {
@@ -1202,12 +1275,11 @@ impl GitGApp {
                                     .clone()
                                     .map(|oid| CurrentObject::Commit { oid });
                             }
-                            if view.current_object.is_none() {
-                                if let Some(oid) = &view.selected_commit {
+                            if view.current_object.is_none()
+                                && let Some(oid) = &view.selected_commit {
                                     view.current_object =
                                         Some(CurrentObject::Commit { oid: oid.clone() });
                                 }
-                            }
                         }
                     }
                     RepoEvent::Meta { result, .. } => {
@@ -1329,7 +1401,7 @@ impl GitGApp {
                                     };
                                     let short: String = oid.chars().take(7).collect();
                                     view.toast = Some(Toast::info(format!(
-                                        "已提交 {short} 到 {target}"
+                                        "已提交 {short} 到 {target}（未运行 Git hooks）"
                                     )));
                                 }
                             }
@@ -1361,8 +1433,7 @@ impl GitGApp {
                             (op, Ok(_outcome)) => {
                                 if is_active
                                     && matches!(op, OpKind::Stage | OpKind::Unstage)
-                                {
-                                    if let Some(snapshot) = &session.snapshot {
+                                    && let Some(snapshot) = &session.snapshot {
                                         let rows = flatten_rows(snapshot);
                                         if let Some(focus) = view.focus.as_ref() {
                                             view.selected =
@@ -1371,7 +1442,6 @@ impl GitGApp {
                                                 current_object_from_selection(view);
                                         }
                                     }
-                                }
                             }
                             (_, Err(err)) => {
                                 view.toast = Some(Toast::error(err.user_message));
@@ -1499,6 +1569,13 @@ impl GitGApp {
             self.submit_commit();
         }
 
+        // 即使提交文本域拥有焦点，手动刷新仍然有效。
+        if (ui.take_key(Key::F5) || ui.shortcut_pressed(Shortcut::new('r').ctrl()))
+            && let Some(session) = self.current_mut()
+                && !session.worker_dead {
+                    session.refresh();
+                }
+
         if self.is_editing() {
             return;
         }
@@ -1533,9 +1610,9 @@ impl GitGApp {
             self.view.focus = move_focus(&rows, self.view.focus.as_ref(), -1);
         }
 
-        if ui.take_key(Key::Space) {
-            if let Some(focus) = self.view.focus.clone() {
-                if let Some(row) = rows.iter().find(|row| row_matches(row, &focus)) {
+        if ui.take_key(Key::Space)
+            && let Some(focus) = self.view.focus.clone()
+                && let Some(row) = rows.iter().find(|row| row_matches(row, &focus)) {
                     match row.section {
                         ListSection::Conflict => {
                             self.view.toast =
@@ -1549,13 +1626,12 @@ impl GitGApp {
                         }
                     }
                 }
-            }
-        }
     }
 }
 
 impl App for GitGApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        self.apply_theme(ui);
         self.process_events();
         self.handle_dropped_files(ui);
 
@@ -1572,11 +1648,10 @@ impl App for GitGApp {
             session.handle.set_event_notifier(move || waker.wake());
         }
 
-        if let Some(toast) = &self.view.toast {
-            if toast.at.elapsed() >= TOAST_DURATION {
+        if let Some(toast) = &self.view.toast
+            && toast.at.elapsed() >= TOAST_DURATION {
                 self.view.toast = None;
             }
-        }
 
         self.handle_keyboard(ui);
         self.sync_drawer_requests();
@@ -2079,6 +2154,7 @@ mod tests {
             modal: None,
             badge_menu: None,
             hover_repo_tab: None,
+            theme: ThemeMode::Night,
         };
         repair_view_rows(&mut view, &rows);
         assert!(view.selected.is_none());
@@ -2633,8 +2709,10 @@ mod tests {
         );
         assert_eq!(escape_current_object(None), None);
 
-        let mut view = ViewState::default();
-        view.selected = Some(key(ListSection::Staged, "b.txt"));
+        let mut view = ViewState {
+            selected: Some(key(ListSection::Staged, "b.txt")),
+            ..ViewState::default()
+        };
         assert_eq!(
             current_object_from_selection(&view),
             Some(CurrentObject::Change {
@@ -3658,8 +3736,10 @@ mod tests {
         let dir = crate::git::test_support::repo_with_changes();
         let config = tempfile::tempdir().unwrap();
         let recent_file = config.path().join("gitg").join("recent.txt");
-        let mut app = GitGApp::default();
-        app.recent_path = Some(recent_file.clone());
+        let mut app = GitGApp {
+            recent_path: Some(recent_file.clone()),
+            ..GitGApp::default()
+        };
 
         app.open_repo(dir.path()).unwrap();
         let canonical = dir.path().canonicalize().unwrap();
@@ -3709,11 +3789,13 @@ mod tests {
 
     #[test]
     fn offscreen_empty_state_with_recent_list_renders() {
-        let mut app = GitGApp::default();
-        app.recent = vec![
-            PathBuf::from("/tmp/gitg-recent-one"),
-            PathBuf::from("/tmp/gitg-recent-two"),
-        ];
+        let mut app = GitGApp {
+            recent: vec![
+                PathBuf::from("/tmp/gitg-recent-one"),
+                PathBuf::from("/tmp/gitg-recent-two"),
+            ],
+            ..GitGApp::default()
+        };
         let mut target = test_target();
         let mut ctx = Context::new(Theme::dark());
         for _ in 0..3 {
@@ -3749,4 +3831,287 @@ mod tests {
         }
     }
 
+    #[test]
+    fn section_bulk_action_only_for_non_empty_staged_and_unstaged() {
+        assert_eq!(
+            section_bulk_action(ListSection::Staged, 2),
+            Some(BulkAction::UnstageAll)
+        );
+        assert_eq!(
+            section_bulk_action(ListSection::Unstaged, 1),
+            Some(BulkAction::StageAll)
+        );
+        assert_eq!(section_bulk_action(ListSection::Staged, 0), None);
+        assert_eq!(section_bulk_action(ListSection::Unstaged, 0), None);
+        assert_eq!(section_bulk_action(ListSection::Conflict, 3), None);
+        assert_eq!(BulkAction::StageAll.label(), "全部暂存");
+        assert_eq!(BulkAction::UnstageAll.label(), "全部取消");
+    }
+
+    #[test]
+    fn theme_mode_toggles_and_maps_to_appearance() {
+        let mode = ThemeMode::default();
+        assert_eq!(mode, ThemeMode::Night);
+        assert_eq!(mode.appearance(), Appearance::Dark);
+        assert_eq!(mode.icon(), "☾");
+        assert!(mode.toggle_tooltip().contains("晴昼"));
+
+        let day = mode.toggled();
+        assert_eq!(day, ThemeMode::Day);
+        assert_eq!(day.appearance(), Appearance::Light);
+        assert_eq!(day.icon(), "☀");
+        assert!(day.toggle_tooltip().contains("夜航"));
+        assert_eq!(day.toggled(), ThemeMode::Night);
+    }
+
+    #[test]
+    fn offscreen_f5_refreshes_even_while_commit_input_focused() {
+        let dir = crate::git::test_support::repo_with_changes();
+        let mut app = GitGApp::default();
+        app.open_repo(dir.path()).unwrap();
+        let mut target = test_target();
+        let mut ctx = Context::new(Theme::dark());
+        settle_snapshot(&mut ctx, &mut target, &mut app);
+
+        let session = app.current_mut().expect("session");
+        session.index_indicator = IndexIndicator::default();
+        app.view.commit_input_focused = true;
+        ctx.input.push_key(Key::F5);
+        ctx.frame(&mut target, &mut app);
+        let session = app.current().expect("session");
+        assert!(
+            session.index_indicator.active_until.is_some()
+                || session.index_indicator.last_done_at.is_some()
+        );
+        for session in &app.repos {
+            session.handle.shutdown();
+        }
+    }
+
+    #[test]
+    fn offscreen_clean_repo_renders_clean_changes_state() {
+        let dir = crate::git::test_support::repo_clean();
+        let mut app = GitGApp::default();
+        app.open_repo(dir.path()).unwrap();
+        let mut target = test_target();
+        let mut ctx = Context::new(Theme::dark());
+        wait_for(&mut ctx, &mut target, &mut app, |app| {
+            app.current()
+                .and_then(|session| session.snapshot.as_ref())
+                .is_some_and(|snapshot| snapshot.entries.is_empty())
+        });
+        assert!(flatten_rows(app.current().unwrap().snapshot.as_ref().unwrap()).is_empty());
+        ctx.frame(&mut target, &mut app);
+        for session in &app.repos {
+            session.handle.shutdown();
+        }
+    }
+
+    #[test]
+    fn offscreen_sync_walkthrough_renders_all_five_states() {
+        let dir = crate::git::test_support::repo_with_unstaged_change();
+        let mut app = GitGApp::default();
+        app.open_repo(dir.path()).unwrap();
+        let mut target = test_target();
+        let mut ctx = Context::new(Theme::dark());
+        settle_snapshot(&mut ctx, &mut target, &mut app);
+
+        // 1. 同步中的进度条。
+        {
+            let session = app.current_mut().unwrap();
+            session.syncing = true;
+            session.syncing_op = Some(SyncOp::Fetch);
+            session.sync_progress = Some(SyncProgress {
+                op: SyncOp::Fetch,
+                stage: "counting".to_string(),
+                done: 3,
+                total: Some(10),
+                percent: Some(30),
+            });
+        }
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        assert!(matches!(
+            pick_sync_bar(app.current().unwrap()),
+            SyncBarState::Progress(_)
+        ));
+
+        // 2. 非快进拒绝条。
+        {
+            let session = app.current_mut().unwrap();
+            session.syncing = false;
+            session.syncing_op = None;
+            session.sync_progress = None;
+            session.push_rejected = Some(Some(2));
+        }
+        ctx.frame(&mut target, &mut app);
+        assert!(matches!(
+            pick_sync_bar(app.current().unwrap()),
+            SyncBarState::Rejected { .. }
+        ));
+
+        // 3. 首次 push 确认模态框。
+        {
+            let session = app.current_mut().unwrap();
+            session.push_rejected = None;
+        }
+        app.view.modal = Some(Modal::FirstPush {
+            branch: "main".to_string(),
+            remote: "origin".to_string(),
+        });
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        assert!(matches!(app.view.modal, Some(Modal::FirstPush { .. })));
+        app.cancel_modal();
+        ctx.frame(&mut target, &mut app);
+
+        // 4. 带冲突 snapshot 的 pull/merge 冲突条。
+        {
+            let session = app.current_mut().unwrap();
+            session.meta = Some(test_meta(
+                RepoOpState::Merging {
+                    source: "origin/main".to_string(),
+                    target: "main".to_string(),
+                },
+                Vec::new(),
+                Vec::new(),
+            ));
+            session.snapshot = Some(Snapshot::new(
+                HeadState::Normal {
+                    branch: "main".to_string(),
+                    oid: "abc123".to_string(),
+                    ahead: None,
+                    behind: None,
+                },
+                vec![status("conflict.txt", None, None, true)],
+            ));
+        }
+        app.view.current_object = None;
+        app.view.selected = None;
+        app.view.focus = None;
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        assert!(matches!(
+            pick_sync_bar(app.current().unwrap()),
+            SyncBarState::Merge { conflicts: 1, .. }
+        ));
+
+        // 5. 认证失败 toast。
+        app.view.toast = Some(Toast::error("推送失败：认证失败"));
+        ctx.frame(&mut target, &mut app);
+        let toast = app.view.toast.as_ref().expect("auth toast");
+        assert_eq!(toast.kind, ToastKind::Error);
+        assert!(toast.message.contains("认证失败"));
+
+        for session in &app.repos {
+            session.handle.shutdown();
+        }
+    }
+
+    #[test]
+    fn offscreen_long_diff_renders_word_highlights_and_overview_bar() {
+        use crate::git::types::{DiffLine, DiffLineKind, Hunk};
+
+        let dir = crate::git::test_support::repo_with_unstaged_change();
+        let mut app = GitGApp::default();
+        app.open_repo(dir.path()).unwrap();
+        let mut target = test_target();
+        let mut ctx = Context::new(Theme::dark());
+        settle_snapshot(&mut ctx, &mut target, &mut app);
+
+        let mut lines = Vec::new();
+        for index in 0..10u32 {
+            lines.push(DiffLine {
+                kind: DiffLineKind::Context,
+                old_lineno: Some(index + 1),
+                new_lineno: Some(index + 1),
+                content: format!("context line {index}"),
+            });
+        }
+        for index in 0..5u32 {
+            lines.push(DiffLine {
+                kind: DiffLineKind::Del,
+                old_lineno: Some(11 + index),
+                new_lineno: None,
+                content: format!("let value = foo(old_{index}, keep);"),
+            });
+        }
+        for index in 0..5u32 {
+            lines.push(DiffLine {
+                kind: DiffLineKind::Add,
+                old_lineno: None,
+                new_lineno: Some(11 + index),
+                content: format!("let value = foo(new_{index}, keep);"),
+            });
+        }
+        for index in 0..20u32 {
+            lines.push(DiffLine {
+                kind: DiffLineKind::Context,
+                old_lineno: Some(16 + index),
+                new_lineno: Some(16 + index),
+                content: format!("tail line {index}"),
+            });
+        }
+        let diff = FileDiff {
+            old_path: None,
+            binary: false,
+            truncated: false,
+            additions: 5,
+            deletions: 5,
+            hunks: vec![Hunk {
+                old_start: 1,
+                old_lines: 35,
+                new_start: 1,
+                new_lines: 35,
+                header: "@@ -1,35 +1,35 @@".to_string(),
+                lines,
+            }],
+        };
+        let path = PathBuf::from("tracked.txt");
+        {
+            let session = app.current_mut().unwrap();
+            session.drawer_diff_key =
+                Some(diff_key_for_change(ListSection::Unstaged, &path));
+            session.drawer_diff = Some(diff);
+            session.drawer_file = Some(path.clone());
+        }
+        app.view.selected = Some(RowKey {
+            section: ListSection::Unstaged,
+            path: path.clone(),
+        });
+        app.view.current_object = Some(CurrentObject::Change {
+            section: ListSection::Unstaged,
+            path,
+        });
+        app.view.diff_mode = DiffMode::Unified;
+        ctx.frame(&mut target, &mut app);
+        app.view.diff_mode = DiffMode::Split;
+        ctx.frame(&mut target, &mut app);
+        assert!(app
+            .current()
+            .is_some_and(|session| session.drawer_diff.is_some()));
+        for session in &app.repos {
+            session.handle.shutdown();
+        }
+    }
+
+    #[test]
+    fn offscreen_theme_switches_at_runtime_between_night_and_day() {
+        let mut app = GitGApp::default();
+        let mut target = test_target();
+        let mut ctx = Context::new(Theme::dark());
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(ctx.appearance(), Appearance::Dark);
+        assert_eq!(app.applied_theme, Some(ThemeMode::Night));
+
+        app.view.theme = ThemeMode::Day;
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(ctx.appearance(), Appearance::Light);
+        assert_eq!(app.applied_theme, Some(ThemeMode::Day));
+
+        app.view.theme = ThemeMode::Night;
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(ctx.appearance(), Appearance::Dark);
+        assert_eq!(app.applied_theme, Some(ThemeMode::Night));
+    }
 }

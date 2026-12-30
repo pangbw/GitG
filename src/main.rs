@@ -3,13 +3,15 @@ mod git;
 mod recent;
 mod ui;
 
-use cpui::Options;
+use cpui::{Appearance, Options, Theme};
 
 fn main() -> Result<(), cpui::Error> {
     let options = Options::new("GitG")
         .size(1100, 720)
         .min_size(720, 480)
         .centered()
+        .themes(Theme::light(), Theme::dark())
+        .appearance(Appearance::Dark)
         .font(cpui::FontSpec::Bytes(include_bytes!(
             "../assets/fonts/Inter-Regular.ttf"
         )))

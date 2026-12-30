@@ -46,7 +46,7 @@ fn render_progress(ui: &mut Ui<'_>, session: &RepoSession, progress: &SyncBarPro
         .children(|ui| {
             ui.spinner().size(12.0);
             ui.text(action_label).text_sm().font_medium();
-            ui.text(format!("{target}")).text_sm().muted();
+            ui.text(target).text_sm().muted();
             if let Some(stage) = &progress.stage {
                 ui.text(stage).text_sm().muted().truncate();
             }

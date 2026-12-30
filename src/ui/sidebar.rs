@@ -3,8 +3,9 @@ use std::path::Path;
 use cpui::{Color, IconName, Rect, Style, Theme, Ui};
 
 use crate::app::{
-    commit_button_state, commit_status_text, flatten_rows, select_change_object,
-    try_submit_commit, GitGApp, ListSection, Row, RowKey, RowKind, Toast, ViewState,
+    commit_button_state, commit_status_text, flatten_rows, section_bulk_action,
+    select_change_object, try_submit_commit, BulkAction, GitGApp, ListSection, Row, RowKey,
+    RowKind, Toast, ViewState,
 };
 use crate::git::types::{EntryKind, Snapshot};
 use crate::git::worker::RepoHandle;
@@ -107,12 +108,31 @@ pub fn render(ui: &mut Ui<'_>, app: &mut GitGApp) {
                     }
                     let title = section_title(section);
                     let count = section_rows.len();
-                    ui.row().w_fill().px(12).pt(10).pb(4).children(|ui| {
-                        ui.text(format!("{title} {count}"))
-                            .text_sm()
-                            .font_semibold()
-                            .muted();
-                    });
+                    let bulk = section_bulk_action(section, count);
+                    ui.row()
+                        .w_fill()
+                        .px(12)
+                        .pt(10)
+                        .pb(4)
+                        .items_center()
+                        .justify_between()
+                        .children(|ui| {
+                            ui.text(format!("{title} {count}"))
+                                .text_sm()
+                                .font_semibold()
+                                .muted();
+                            if let Some(action) = bulk
+                                && ui.button(action.label()).small().ghost().clicked() {
+                                    match action {
+                                        BulkAction::StageAll => {
+                                            handle.stage_all();
+                                        }
+                                        BulkAction::UnstageAll => {
+                                            handle.unstage_all();
+                                        }
+                                    }
+                                }
+                        });
                     for row in section_rows {
                         render_row(ui, view, row, &handle, &repo_root, &mut hovered_key);
                     }
@@ -169,11 +189,10 @@ fn render_commit_area(
                 .w_fill()
                 .disabled(!enabled)
                 .clicked();
-            if clicked && enabled {
-                if let Some(snapshot) = snapshot {
+            if clicked && enabled
+                && let Some(snapshot) = snapshot {
                     let _ = try_submit_commit(view, snapshot, handle);
                 }
-            }
         });
 }
 

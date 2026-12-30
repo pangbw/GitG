@@ -183,11 +183,10 @@ fn render_empty_state(ui: &mut Ui<'_>, app: &mut GitGApp) {
     if let Some(path) = remove_path {
         app.remove_recent(&path);
     }
-    if let Some(path) = open_path {
-        if let Err(err) = app.open_repo(&path) {
+    if let Some(path) = open_path
+        && let Err(err) = app.open_repo(&path) {
             app.view.toast = Some(Toast::error(err.user_message));
         }
-    }
 }
 
 /// 右侧提交图视图。
@@ -708,7 +707,7 @@ mod tests {
                 kind: EdgeKind::BranchOut,
             }],
         };
-        assert_eq!(graph_column_width(&[row.clone()]), 46.0);
+        assert_eq!(graph_column_width(std::slice::from_ref(&row)), 46.0);
         let wider = GraphRow {
             lane: 2,
             edges: vec![GraphEdge {

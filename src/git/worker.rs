@@ -470,6 +470,7 @@ impl WorkerCtx {
     }
 }
 
+#[derive(Default)]
 struct JobShared {
     started_sent: bool,
     finished: bool,
@@ -477,16 +478,6 @@ struct JobShared {
     pending_progress: Option<SyncProgress>,
 }
 
-impl Default for JobShared {
-    fn default() -> Self {
-        Self {
-            started_sent: false,
-            finished: false,
-            finished_sent: false,
-            pending_progress: None,
-        }
-    }
-}
 
 struct JobHandle {
     tx: Sender<RepoEvent>,
@@ -1112,6 +1103,8 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
 
+    type GraphCalls = Arc<Mutex<Vec<(usize, usize)>>>;
+
     #[derive(Default)]
     struct FakeEngine {
         snapshot_delay: Duration,
@@ -1120,7 +1113,7 @@ mod tests {
         panic_on_diff: bool,
         fetch_progress: bool,
         snapshot_calls: Option<Arc<AtomicUsize>>,
-        graph_calls: Option<Arc<Mutex<Vec<(usize, usize)>>>>,
+        graph_calls: Option<GraphCalls>,
         graph_page: Option<GraphPage>,
     }
 
@@ -1206,11 +1199,10 @@ mod tests {
         }
 
         fn graph(&mut self, limit: usize, skip: usize) -> Result<GraphPage, GitError> {
-            if let Some(calls) = &self.graph_calls {
-                if let Ok(mut calls) = calls.lock() {
+            if let Some(calls) = &self.graph_calls
+                && let Ok(mut calls) = calls.lock() {
                     calls.push((limit, skip));
                 }
-            }
             Ok(self.graph_page.clone().unwrap_or(GraphPage {
                 commits: Vec::new(),
                 has_more: false,

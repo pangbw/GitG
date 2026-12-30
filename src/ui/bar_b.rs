@@ -295,6 +295,16 @@ fn render_repo_row(
             }
 
             ui.spacer();
+
+            let theme_mode = view.theme;
+            let toggle = ui
+                .button(theme_mode.icon())
+                .small()
+                .ghost()
+                .tooltip(theme_mode.toggle_tooltip());
+            if toggle.clicked() {
+                view.theme = theme_mode.toggled();
+            }
         });
     view.hover_repo_tab = hover_now;
 }
@@ -648,11 +658,10 @@ fn render_index_indicator(ui: &mut Ui<'_>, session: &RepoSession) {
                 .text_color(theme.success);
             if let Some(done_at) = indicator.last_done_at {
                 let elapsed = now.saturating_duration_since(done_at);
-                if let Some(remaining) = INDEX_DONE_WINDOW.checked_sub(elapsed) {
-                    if !remaining.is_zero() {
+                if let Some(remaining) = INDEX_DONE_WINDOW.checked_sub(elapsed)
+                    && !remaining.is_zero() {
                         ui.request_repaint_after(remaining);
                     }
-                }
             }
         }
         IndexIndicatorState::Idle => {

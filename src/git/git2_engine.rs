@@ -183,13 +183,11 @@ impl Git2Engine {
     fn main_worktree_path(&self) -> PathBuf {
         let commondir = self.repo.commondir();
         if let Some(workdir) = self.repo.workdir() {
-            if commondir.file_name().and_then(|name| name.to_str()) == Some(".git") {
-                if let Some(parent) = commondir.parent() {
-                    if !parent.as_os_str().is_empty() {
+            if commondir.file_name().and_then(|name| name.to_str()) == Some(".git")
+                && let Some(parent) = commondir.parent()
+                    && !parent.as_os_str().is_empty() {
                         return parent.to_path_buf();
                     }
-                }
-            }
             return workdir.to_path_buf();
         }
         self.workdir.clone()
@@ -509,15 +507,14 @@ impl Git2Engine {
     ) -> Result<(AnnotatedCommit<'_>, bool), GitError> {
         for (prefix, is_remote) in [("refs/heads/", false), ("refs/remotes/", true)] {
             let full = format!("{prefix}{branch}");
-            if let Ok(reference) = self.repo.find_reference(&full) {
-                if let Ok(commit) = reference.peel_to_commit() {
+            if let Ok(reference) = self.repo.find_reference(&full)
+                && let Ok(commit) = reference.peel_to_commit() {
                     let annotated = self
                         .repo
                         .find_annotated_commit(commit.id())
                         .map_err(git_error)?;
                     return Ok((annotated, is_remote));
                 }
-            }
         }
         Err(GitError {
             kind: GitErrorKind::NotFound,
@@ -989,11 +986,10 @@ impl Git2Engine {
             );
         });
         callbacks.push_update_reference(move |_refname, status| {
-            if let Some(status) = status {
-                if let Ok(mut slot) = rejected_callback.try_borrow_mut() {
+            if let Some(status) = status
+                && let Ok(mut slot) = rejected_callback.try_borrow_mut() {
                     *slot = Some(status.to_string());
                 }
-            }
             Ok(())
         });
 
@@ -1156,11 +1152,10 @@ impl GitEngine for Git2Engine {
                 .map(|entry| {
                     PathBuf::from(String::from_utf8_lossy(&entry.path).into_owned())
                 });
-                if let Some(path) = path {
-                    if !paths.contains(&path) {
+                if let Some(path) = path
+                    && !paths.contains(&path) {
                         paths.push(path);
                     }
-                }
             }
             paths
         };
@@ -1268,15 +1263,12 @@ impl GitEngine for Git2Engine {
         let relative = self.repo_relative_path(path)?;
         let snapshot = self.snapshot()?;
         let mut paths = vec![relative.clone()];
-        if let Some(entry) = snapshot.entries.iter().find(|entry| entry.path == relative) {
-            if let Some(change) = &entry.staged {
-                if change.kind == EntryKind::Renamed {
-                    if let Some(old_path) = &change.old_path {
+        if let Some(entry) = snapshot.entries.iter().find(|entry| entry.path == relative)
+            && let Some(change) = &entry.staged
+                && change.kind == EntryKind::Renamed
+                    && let Some(old_path) = &change.old_path {
                         paths.insert(0, old_path.clone());
                     }
-                }
-            }
-        }
 
         match self.repo.head() {
             Ok(head) => {
@@ -1446,11 +1438,10 @@ impl GitEngine for Git2Engine {
         }
 
         let probe_index = skip.saturating_add(limit);
-        let mut index = 0usize;
         let mut has_more = false;
         let mut lanes: Vec<Option<Oid>> = Vec::new();
         let mut rows = Vec::new();
-        for oid in walk {
+        for (index, oid) in walk.enumerate() {
             let oid = oid.map_err(git_error)?;
             if index == probe_index {
                 has_more = true;
@@ -1554,7 +1545,6 @@ impl GitEngine for Git2Engine {
                     edges,
                 });
             }
-            index += 1;
         }
         Ok(GraphPage {
             commits: rows,
@@ -1762,8 +1752,8 @@ impl GitEngine for Git2Engine {
                 None
             }
         });
-        if let Some(name) = unborn_branch {
-            if !name.is_empty()
+        if let Some(name) = unborn_branch
+            && !name.is_empty()
                 && !result
                     .iter()
                     .any(|branch| !branch.is_remote && branch.name == name)
@@ -1778,7 +1768,6 @@ impl GitEngine for Git2Engine {
                     oid: String::new(),
                 });
             }
-        }
 
         let remote_branches = self
             .repo
@@ -2215,7 +2204,7 @@ fn split_commit_message(message: &str) -> (String, String) {
         .to_string();
     let rest = lines.next().unwrap_or("");
     let body = rest
-        .trim_start_matches(|character| character == '\r' || character == '\n')
+        .trim_start_matches(['\r', '\n'])
         .to_string();
     (subject, body)
 }
@@ -2382,13 +2371,11 @@ fn credentials_callback(
 ) -> impl FnMut(&str, Option<&str>, CredentialType) -> Result<Cred, git2::Error> {
     move |url, username, _allowed| {
         let http = url.starts_with("https://") || url.starts_with("http://");
-        if !http {
-            if let Some(user) = username {
-                if let Ok(credential) = Cred::ssh_key_from_agent(user) {
+        if !http
+            && let Some(user) = username
+                && let Ok(credential) = Cred::ssh_key_from_agent(user) {
                     return Ok(credential);
                 }
-            }
-        }
         if let Ok(credential) = Cred::credential_helper(&config, url, username) {
             return Ok(credential);
         }
@@ -2466,22 +2453,20 @@ fn find_renames(diff: &mut Diff<'_>, for_untracked: bool) -> Result<(), GitError
 
 fn status_entry_path(entry: &StatusEntry<'_>) -> Option<PathBuf> {
     let status = entry.status();
-    if status.contains(Status::INDEX_RENAMED) {
-        if let Some(path) = entry
+    if status.contains(Status::INDEX_RENAMED)
+        && let Some(path) = entry
             .head_to_index()
             .and_then(|delta| delta.new_file().path().map(Path::to_path_buf))
         {
             return Some(path);
         }
-    }
-    if status.contains(Status::WT_RENAMED) {
-        if let Some(path) = entry
+    if status.contains(Status::WT_RENAMED)
+        && let Some(path) = entry
             .index_to_workdir()
             .and_then(|delta| delta.new_file().path().map(Path::to_path_buf))
         {
             return Some(path);
         }
-    }
     entry
         .path()
         .map(PathBuf::from)
@@ -2654,8 +2639,8 @@ fn collect_file_diff(
                 };
 
                 if stored < MAX_DIFF_LINES {
-                    if let Some(index) = current_hunk {
-                        if let Some(target) = hunks.get_mut(index) {
+                    if let Some(index) = current_hunk
+                        && let Some(target) = hunks.get_mut(index) {
                             target.lines.push(DiffLine {
                                 kind,
                                 old_lineno: line.old_lineno(),
@@ -2664,7 +2649,6 @@ fn collect_file_diff(
                             });
                             stored += 1;
                         }
-                    }
                 } else {
                     truncated = true;
                 }
@@ -2794,22 +2778,20 @@ fn merge_source(git_dir: &Path) -> String {
 }
 
 fn op_source(git_dir: &Path, head_file: &str) -> String {
-    if let Some(message) = read_trimmed(git_dir.join("MERGE_MSG")) {
-        if let Some(name) = quoted_name(&message) {
+    if let Some(message) = read_trimmed(git_dir.join("MERGE_MSG"))
+        && let Some(name) = quoted_name(&message) {
             if name.len() >= 40 && name.chars().all(|character| character.is_ascii_hexdigit()) {
                 return short_hash(&name);
             }
             return name;
         }
-    }
-    if let Some(head) = read_trimmed(git_dir.join(head_file)) {
-        if let Some(first) = head.lines().next() {
+    if let Some(head) = read_trimmed(git_dir.join(head_file))
+        && let Some(first) = head.lines().next() {
             let first = first.trim();
             if !first.is_empty() {
                 return short_hash(first);
             }
         }
-    }
     head_file.to_string()
 }
 
@@ -4503,14 +4485,12 @@ mod tests {
 
         let generation = handle.meta();
         assert_eq!(generation, 1);
-        let meta = loop {
-            match rx.recv_timeout(Duration::from_secs(2)).expect("meta event") {
-                RepoEvent::Meta { r#gen, result } => {
-                    assert_eq!(r#gen, generation);
-                    break result.expect("meta result");
-                }
-                other => panic!("unexpected event before meta: {other:?}"),
+        let meta = match rx.recv_timeout(Duration::from_secs(2)).expect("meta event") {
+            RepoEvent::Meta { r#gen, result } => {
+                assert_eq!(r#gen, generation);
+                result.expect("meta result")
             }
+            other => panic!("unexpected event before meta: {other:?}"),
         };
         assert!(!meta.worktrees.is_empty());
         assert!(!meta.branches.is_empty());

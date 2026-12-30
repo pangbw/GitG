@@ -14,19 +14,17 @@ pub fn recent_file_path() -> PathBuf {
             return PathBuf::from(appdata).join("gitg").join("recent.txt");
         }
     }
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
-        if !xdg.is_empty() {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+        && !xdg.is_empty() {
             return PathBuf::from(xdg).join("gitg").join("recent.txt");
         }
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        if !home.is_empty() {
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty() {
             return PathBuf::from(home)
                 .join(".config")
                 .join("gitg")
                 .join("recent.txt");
         }
-    }
     PathBuf::from(".config").join("gitg").join("recent.txt")
 }
 
@@ -84,11 +82,10 @@ pub fn load_recent(file: &Path) -> Vec<PathBuf> {
 
 /// 写入最近列表，必要时创建父目录。
 pub fn save_recent(file: &Path, list: &[PathBuf]) -> std::io::Result<()> {
-    if let Some(parent) = file.parent() {
-        if !parent.as_os_str().is_empty() {
+    if let Some(parent) = file.parent()
+        && !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
-    }
     std::fs::write(file, format_recent(list))
 }
 

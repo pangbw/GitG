@@ -113,12 +113,11 @@ pub fn render(ui: &mut Ui<'_>, session: &RepoSession, view: &mut ViewState) {
             }
             if grip.double_clicked() {
                 view.drawer_collapsed = !view.drawer_collapsed;
-            } else if grip.pressed() && !view.drawer_collapsed {
-                if let Some((_, pointer_y)) = ui.pointer() {
+            } else if grip.pressed() && !view.drawer_collapsed
+                && let Some((_, pointer_y)) = ui.pointer() {
                     view.drawer_height =
                         (window_height - pointer_y).clamp(DRAWER_MIN_HEIGHT, max_height);
                 }
-            }
 
             let now_secs = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
