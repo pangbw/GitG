@@ -195,7 +195,16 @@ fn render_commit_area(
                 None if worker_dead => ("仓库连接已断开".to_string(), false),
                 None => ("正在读取仓库…".to_string(), false),
             };
-            ui.text(status).text_sm().muted().truncate().w_fill();
+            // 禁用态下这行状态就是提交按钮的对照物。#A1A1AA（theme.muted_foreground）
+            // 对深背景只有 3.07:1，小字号 AA 门槛 4.5:1。设计师实测 #D4D4D4 到 5.30:1，
+            // 留足余量（#C4C4C4 只有 4.50 骑线，子像素抗锯齿会拉下去）。
+            // 底色 #2D518D 不动，保住与主色 #3B82F6 的层级关系。
+            let status_color = cpui::Color::hex(0xd4d4d4);
+            ui.text(status)
+                .text_sm()
+                .text_color(status_color)
+                .truncate()
+                .w_fill();
 
             let clicked = ui
                 .button("提交")
