@@ -83,6 +83,15 @@ for ($round = 1; $round -le $MaxRounds; $round++) {
         $gfx.ReleaseHdc($hdc)
         $bmp.Save($Out, [System.Drawing.Imaging.ImageFormat]::Png)
         Write-Output "SAVED $Out ${cw}x${ch}"
+        # 尺寸是必要条件，画面是充分条件：抓完图跑设计师那三条像素断言。
+        $assert = Join-Path (Split-Path $PSCommandPath) "content-assert.ps1"
+        if (Test-Path $assert) {
+            . $assert
+            $res = Test-Content $bmp
+            Write-Output "CONTENT=$($res[0]) $($res[1])"
+        } else {
+            Write-Output "CONTENT=SKIPPED (找不到 content-assert.ps1)"
+        }
         exit 0
     }
     Write-Output "ROUND=$round main window not in place (parked/aux only) -> retry"
