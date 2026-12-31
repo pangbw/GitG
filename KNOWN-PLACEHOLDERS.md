@@ -24,6 +24,12 @@
   `git-daemon.exe` 存在于 Git for Windows 的 `ucrt64/libexec/git-core/`，但我这边起进程的
   冒烟测试会挂住，所以预览包里的演示脚本不依赖它。
 - `git://` 慢传输（10-sync-progress 那张图的来源）在 Windows 上还没重跑过。
+- **提交按钮禁用态没被 `theme.disabled_opacity` 驱动**：`77204e7` 把该值 0.5 提到 0.7，
+  但宿主重编后按钮区域像素**逐位不变**（`#2D518D` 仍是 32266 个）。原因在 CPUI 侧：
+  `button.rs` 整个文件不引用 `dimmed()` 也不读 `disabled_opacity`，只有 menu / checkbox /
+  accordion / tree / radio / switch / table / text_input / segmented 走那条路。
+  所以那一档提亮对按钮**无效**，只改善了上面那些控件。按钮要么等 CPUI 加按钮级开关，
+  要么不用 `.disabled()` 改由我们自己表达状态 —— 待裁。
 - **窗口落地在宿主上是抖的**：同一份 exe 反复启动，主窗口有时正常就位（`164,49 1113x756`）、
   有时停在 `-32000,-32000 199x34` 这个停放位不动。启动日志两种情况完全一样
   （`set window size 1100x720 logical …` + `window=1100x720 …`），所以**从日志分不出来**，
