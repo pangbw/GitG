@@ -120,6 +120,7 @@ mise exec -- cargo clippy --all-targets
   ```
 - 窗口尺寸与缩放：顺序固定 **zoom → 写尺寸 → clamp**。真值来源是常量 `DEFAULT_LOGICAL=(1100,720)`（隐式）或显式 `--size`/`GITG_SIZE` 的请求值，两条路合流成同一次无条件 `set_window_size(逻辑)`，显式路径不经除法。日志 `[gitg] set window size 1100x720 logical source=default constant=true clamp_after=true`。未显式给缩放且 `scale_factor != 1.0` 时自动补偿：`[gitg] auto zoom 1.00 -> 0.50 (scale_factor=2.00 source=none)`；显式给了永远照办不叠加。clamp 只在未显式给尺寸时执行，比较统一到逻辑像素并标注单位：`[gitg] clamp window 2200x1440phys -> 1432x820 logical (work area 1440x852 logical, scale_factor=2.00)`。
   - **验收注意事项（两个坑都是实验三发换来的）**：① `set_window_size` 不创建窗口；Windows 宿主上窗口落地依赖 `set_zoom` 的副作用（值 1.0 即可，实测三发对照：不调→只剩辅助窗口，调→窗口出现）。所以隐式分支**恰好一次** `set_zoom(1.0)`，契约由 `zoom_calls` 的单测钉住。② 量窗口前**至少等 12 秒** —— 8 秒时枚举会只看到辅助窗口，误判成「窗口不出现」。③ 左栏比例用**净面板口径**：560/2200 = 25.45%，对应规格里的 280 逻辑 px；算上 13px 窗口边框是 573/2200 = 26.05%，别混用。
+  - **验收截图用重试门脚本**：`demo/windows/acceptance-shot.ps1` —— 启动 → 等 12 秒 → 枚举窗口 → 主窗口不在位就重开，最多 5 轮。以窗口枚举为准，不以日志为准（抖动时两种日志一样）。它同时做了 `SetProcessDpiAwarenessContext(-4)`，量到的就是真实坐标，不用再乘 2。
   `source` 三取一：`embedded`（编进二进制）/ `exe_dir`（exe 同级 `assets/fonts/`）/ `font_dir`（`GITG_FONT_DIR`）。
 - 符号字形（▷ / ◐ 等）目前是碰字体里存在的码位，后续应改为 cpui 图标组件；
 
