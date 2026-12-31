@@ -1005,6 +1005,8 @@ pub struct GitGApp {
     pub zoom_wait_frames: u32,
     /// T20 第二层探针：上一次量到的 outer 位置/尺寸，用于去重。
     pub last_placement: Option<(i32, i32, u32, u32)>,
+    /// 探针已经跑了多少帧。
+    pub probe_frames: u32,
 }
 
 impl GitGApp {
@@ -2117,7 +2119,17 @@ impl GitGApp {
     /// T20 第二层探针：主窗口 outer 位置/尺寸变化时打一行。
     /// 只在变化时打 —— 每帧都打会刷掉日志。
     fn log_placement_probe(&mut self, ui: &mut Ui<'_>) {
-        let Some((x, y, w, h)) = probe_window_rect() else {
+        // 排错阶段：无条件打一行，证明探针本身在跑。
+        // 静默有两种可能（探针没跑 / 跑了但量不到），先分清是哪一种。
+        self.probe_frames += 1;
+        let raw = probe_window_rect();
+        if self.probe_frames <= 3 {
+            eprintln!(
+                "[gitg] diag probe frame={} raw={:?}",
+                self.probe_frames, raw
+            );
+        }
+        let Some((x, y, w, h)) = raw else {
             return;
         };
         if self.last_placement == Some((x, y, w, h)) {
