@@ -95,8 +95,13 @@ for ($i = 1; $i -le $Rounds; $i++) {
         Add-Content -Path $script:outFile -Value ("      dbg assert={0} exists={1} pscmd={2}" -f $assert, (Test-Path $assert), $PSCommandPath)
         if (Test-Path $assert) {
             Add-Type -AssemblyName System.Drawing
+                        Add-Content -Path $script:outFile -Value "      dbg step=addtype"
             . $assert
-            $hwd = Get-InPlaceHwnd $p.Id
+                        Add-Content -Path $script:outFile -Value "      dbg step=dotsourced"
+            try { $hwd = Get-InPlaceHwnd $p.Id } catch {
+                Add-Content -Path $script:outFile -Value ("      dbg gethwd err={0}" -f $_.Exception.Message)
+                $hwd = [IntPtr]::Zero
+            }
             # 调试：上一轮跑完 kind 从没变成 OK_SIZE/OK_CONTENT，先看清是哪一步断了。
             Add-Content -Path $script:outFile -Value ("      dbg assert={0} hwd={1}" -f (Test-Path $assert), $hwd)
             if ($hwd -ne [IntPtr]::Zero) {
