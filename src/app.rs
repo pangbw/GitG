@@ -2512,13 +2512,9 @@ mod tests {
 
     fn test_fonts() -> cpui::FontSet {
         let mut fonts = cpui::FontSet::default();
-        fonts.ui = vec![
-            cpui::FontSpec::Bytes(include_bytes!("../assets/fonts/Inter-Regular.ttf")),
-            cpui::FontSpec::Bytes(include_bytes!("../assets/fonts/NotoSansSC-Regular.ttf")),
-        ];
-        fonts.mono = vec![cpui::FontSpec::Bytes(include_bytes!(
-            "../assets/fonts/Inter-Regular.ttf"
-        ))];
+        // 与真窗口用同一条解析路径，测试才不会掩盖回退分支。
+        fonts.ui = crate::fonts::ui_fonts();
+        fonts.mono = crate::fonts::mono_fonts();
         fonts
     }
 

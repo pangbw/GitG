@@ -1,5 +1,6 @@
 mod app;
 mod demo;
+mod fonts;
 mod git;
 mod recent;
 mod ui;
@@ -13,12 +14,7 @@ fn main() -> Result<(), cpui::Error> {
         .centered()
         .themes(Theme::light(), Theme::dark())
         .appearance(Appearance::Dark)
-        .font(cpui::FontSpec::Bytes(include_bytes!(
-            "../assets/fonts/Inter-Regular.ttf"
-        )))
-        .font(cpui::FontSpec::Bytes(include_bytes!(
-            "../assets/fonts/NotoSansSC-Regular.ttf"
-        )));
+        .fonts(fonts::font_set());
 
     cpui::run(options, app::GitGApp::from_args())
 }
