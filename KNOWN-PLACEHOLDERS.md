@@ -10,13 +10,16 @@
 | Bar B「＋ 添加工作树」 | 点了弹 toast「添加工作树：后续版本」 | `src/ui/bar_b.rs` |
 | 索引指示器百分比 | 抓取时右上角显示的百分比其实是**抓取进度**，不是索引进度 | 同一个 `SyncProgress.percent` 喂了两处；backlog `gtask_29e6729e5e` |
 | 落后提示 | 只在 Bar B 工作树标签显示 `↑N ↓N`，拉取按钮的悬停里还没有落后数 | 设计师建议，backlog `gtask_f2540bf3f6` |
+| 仓库名竖块 | 主区那个竖排的仓库名只是占位，没接到真实仓库元数据 | 设计师验收时指出，待接 `RepoMeta` |
 
 ## 预览包相关
 
 - 字体是 `include_bytes!` 编进二进制的（Inter + NotoSansSC），所以 `assets/fonts/` 只是给
   运行时回退路径用的，删掉不影响启动。
-- Windows 上进程自动探测到的 `scale_factor` 是 2.0，UI 会偏大；可用 `GITG_ZOOM=0.5`
-  或 `--zoom` 压回正常大小。启动日志会打一行 `window=… scale_factor=… zoom=…`。
+- **默认配置即可用**：未显式给 `--zoom`/`GITG_ZOOM` 且探测到 `scale_factor != 1.0` 时会自动
+  补偿（`[gitg] auto zoom 1.00 -> 0.50 (scale_factor=2.00 source=none)`），所以 Windows
+  200% 缩放下双击即可，不必再手动设 `GITG_ZOOM=0.5`。显式给了缩放永远照办、不叠加。
+  WSLg 侧 `scale_factor=1.0` 不触发，出图路径零影响。
 - `demo/x11/*` 那套（`git daemon`、限速代理、X11 启动）只在 WSL 里验过；Windows 上
   `git-daemon.exe` 存在于 Git for Windows 的 `ucrt64/libexec/git-core/`，但我这边起进程的
   冒烟测试会挂住，所以预览包里的演示脚本不依赖它。
