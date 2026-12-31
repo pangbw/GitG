@@ -34,6 +34,13 @@ fn render_progress(ui: &mut Ui<'_>, session: &RepoSession, progress: &SyncBarPro
         None => "同步",
     };
     let target = sync_target(session);
+    // 复核用的证据：同步条上的目标、阶段与计数都打一行，截图脚本据此断言文案。
+    if std::env::var_os("GITG_TRACE_TOAST").is_some() {
+        eprintln!(
+            "[gitg] sync bar target={target} op={action_label} stage={:?} done={:?} total={:?}",
+            progress.stage, progress.done, progress.total
+        );
+    }
     let percent = progress.percent.map(|value| value.min(100));
     ui.row()
         .w_fill()
