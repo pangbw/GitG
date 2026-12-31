@@ -1747,6 +1747,17 @@ pub fn validate_zoom(raw: &str) -> Option<f32> {
 /// 另一帧读到 1100×720），拿它除 scale_factor 等于拿垃圾喂窗口。
 pub const DEFAULT_LOGICAL: (f32, f32) = (1100.0, 720.0);
 
+/// 窗口尺寸的请求值：显式 `--size`/`GITG_SIZE` 用请求值，隐式用常量真值。
+///
+/// 返回 `(逻辑尺寸, 是否来自常量)`。两条路合流成同一次无条件 `set_window_size(逻辑)`，
+/// 所以显式路径**不经任何除法**；第二个值只用于日志。
+pub fn window_size_request(requested: Option<(f32, f32)>) -> ((f32, f32), bool) {
+    match requested {
+        Some(size) => (size, false),
+        None => (DEFAULT_LOGICAL, true),
+    }
+}
+
 /// 隐式自适应的缩放目标：未显式请求且 `scale_factor != 1.0` 时补偿 `1/scale_factor`，
 /// 否则 None（不发 set_zoom）。显式请求永远走显式分支，不参与这里的计算。
 ///
@@ -1926,12 +1937,12 @@ impl GitGApp {
         if !self.size_applied {
             self.size_applied = true;
             // 显式请求用请求值，隐式用常量真值，两条路合流成同一次无条件写。
-            let (w, h) = self.requested_size.unwrap_or(DEFAULT_LOGICAL);
+            let ((w, h), from_constant) = window_size_request(self.requested_size);
             let source = self.size_source.unwrap_or("default");
             ui.set_window_size(w, h);
             eprintln!(
                 "[gitg] set window size {w:.0}x{h:.0} logical source={source} constant={} clamp_after=true",
-                self.requested_size.is_none()
+                from_constant
             );
         }
     }
@@ -2633,6 +2644,32 @@ mod tests {
     }
 
     #[test]
+    /// 窗口尺寸真值来源：显式用请求值且不经除法，隐式恰好一次写常量。
+    #[test]
+    fn window_size_request_uses_constant_only_for_the_implicit_path() {
+        // 隐式：常量真值，且标记为常量来源。
+        let ((w, h), from_constant) = window_size_request(None);
+        assert_eq!((w, h), (1100.0, 720.0));
+        assert!(from_constant);
+        assert_eq!(DEFAULT_LOGICAL, (1100.0, 720.0));
+        // 显式：原值照用，不除不乘（2× 缩放下也不变）。
+        for requested in [
+            (1138.0, 779.0),
+            (900.0, 600.0),
+            (2560.0, 1440.0),
+            (0.0, 0.0),
+        ] {
+            let ((w, h), from_constant) = window_size_request(Some(requested));
+            assert_eq!((w, h), requested, "显式值必须逐位透传");
+            assert!(!from_constant);
+        }
+        // scale_factor 完全不参与这条路径：显式尺寸与缩放无关。
+        assert_eq!(
+            window_size_request(Some((1138.0, 779.0))).0,
+            (1138.0, 779.0)
+        );
+    }
+
     /// 单位对齐的表驱动用例：物理尺寸 + scale_factor 进，逻辑结果出。
     #[test]
     fn clamp_default_size_compares_in_logical_units() {
