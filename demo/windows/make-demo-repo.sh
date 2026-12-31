@@ -20,5 +20,12 @@ printf 'fn main() {\n    println!("v3");\n}\n' > src/main.rs
 git commit -qam "fix: 改回 v3"
 printf 'staged\n' > src/staged.rs && git add src/staged.rs
 printf 'dirty\n' >> src/extra.rs
+# 给 Windows 程序用的路径要转成 C:\... 形式，`/tmp/...` 传给 gitg.exe 它不认。
+if command -v cygpath >/dev/null 2>&1; then
+  WINPATH=$(cygpath -w "$DEMO")
+else
+  WINPATH="$DEMO"
+fi
 echo "DEMO_REPO=$DEMO"
-echo "打开方式：gitg.exe \"$DEMO\""
+echo "DEMO_REPO_WIN=$WINPATH"
+echo "打开方式：gitg.exe \"$WINPATH\""
