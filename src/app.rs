@@ -1001,6 +1001,8 @@ pub struct GitGApp {
     /// T20 诊断：zoom 下发时刻（+ms）与首次拿到 window_monitor 的时刻（+ms）。
     pub diag_zoom_at_ms: Option<u64>,
     pub diag_monitor_at_ms: Option<u64>,
+    /// 为了等 monitor 就绪已经跳过的帧数；超过上限就不再等，避免窗口永远不出现。
+    pub zoom_wait_frames: u32,
 }
 
 impl GitGApp {
@@ -1762,6 +1764,10 @@ pub fn window_size_request(requested: Option<(f32, f32)>) -> ((f32, f32), bool) 
     }
 }
 
+/// 等 monitor 就绪最多跳过的帧数。monitor 一直拿不到时（某些平台/无头环境）
+/// 不能无限等，否则窗口永远不出现。
+pub const MAX_ZOOM_WAIT_FRAMES: u32 = 120;
+
 /// 进程启动以来的毫秒数。T20 诊断用：竞态的两个时间点（monitor 就绪 / zoom 下发）
 /// 都要相对同一个基准才能比。
 pub fn boot_ms() -> u64 {
@@ -1949,6 +1955,17 @@ impl GitGApp {
     /// 应用显式请求的界面缩放（--zoom / GITG_ZOOM）与窗口初始尺寸（--size / GITG_SIZE），各只调用一次，保证幂等。
     fn apply_requested_zoom(&mut self, ui: &mut Ui<'_>) {
         if !self.zoom_applied {
+            // **创建触发延迟到 monitor 就绪那一帧**（@rust 裁法）：20 轮基线里
+            // PARKED 独占 100%、NOWINDOW=0，而每一轮（含成功轮）窗口都在 monitor
+            // 就绪前 2–3ms 被创建 —— 时序结构上真实。延迟之后判别信号变成
+            // 「monitor ready 先于 zoom applied」。
+            //
+            // `zoom_calls` 契约不破：仍然恰好一次，变的只是时机。
+            let monitor_ready = ui.window_monitor().is_some();
+            if !monitor_ready && self.zoom_wait_frames < MAX_ZOOM_WAIT_FRAMES {
+                self.zoom_wait_frames += 1;
+                return;
+            }
             self.zoom_applied = true;
             // 显式与隐式合流成同一次下发：显式用请求值，隐式用 auto_zoom_target
             // 的结果（现在恒 1.0，即无有效补偿）。隐式那一次**不能省** —— 实测
@@ -1958,13 +1975,20 @@ impl GitGApp {
             let z = zoom_calls(self.requested_zoom, ui.scale_factor())[0];
             self.applied_zoom = Some(z);
             ui.set_zoom(z);
-            // T20 诊断：窗口落地依赖这次调用，记下时刻才能和 monitor 就绪时刻对比。
             self.diag_zoom_at_ms = Some(boot_ms());
             eprintln!(
-                "[gitg] diag zoom applied +{}ms value={z:.2} scale_factor={:.2}",
+                "[gitg] diag zoom applied +{}ms value={z:.2} scale_factor={:.2} monitor_ready={} waited_frames={}",
                 self.diag_zoom_at_ms.unwrap(),
-                ui.scale_factor()
+                ui.scale_factor(),
+                monitor_ready,
+                self.zoom_wait_frames
             );
+            if !monitor_ready {
+                eprintln!(
+                    "[gitg] diag zoom fallback: monitor 一直未就绪，等了 {} 帧后照样下发",
+                    MAX_ZOOM_WAIT_FRAMES
+                );
+            }
         }
         if !self.size_applied {
             self.size_applied = true;
@@ -2010,15 +2034,12 @@ impl GitGApp {
         }
     }
 
-    /// 视图参数变化时打印一行诊断日志，便于在宿主上确认 applied_zoom。
-    fn log_viewport(&mut self, ui: &mut Ui<'_>) {
-        let (w, h) = ui.window_size();
-        let scale_factor = ui.scale_factor();
-        let zoom = ui.zoom().max(0.01);
-        let display_scale = scale_factor / zoom;
-        let monitor = ui.window_monitor();
-        // T20 诊断：第一次拿到 monitor 的时刻。只打一次，避免刷屏。
-        if monitor.is_some() && self.diag_monitor_at_ms.is_none() {
+    /// 记录首次拿到 window_monitor 的时刻，只打一次。
+    fn log_monitor_ready(&mut self, ui: &mut Ui<'_>) {
+        if self.diag_monitor_at_ms.is_some() {
+            return;
+        }
+        if ui.window_monitor().is_some() {
             self.diag_monitor_at_ms = Some(boot_ms());
             eprintln!(
                 "[gitg] diag monitor ready +{}ms (zoom applied at {:?})",
@@ -2026,6 +2047,15 @@ impl GitGApp {
                 self.diag_zoom_at_ms
             );
         }
+    }
+
+    /// 视图参数变化时打印一行诊断日志，便于在宿主上确认 applied_zoom。
+    fn log_viewport(&mut self, ui: &mut Ui<'_>) {
+        let (w, h) = ui.window_size();
+        let scale_factor = ui.scale_factor();
+        let zoom = ui.zoom().max(0.01);
+        let display_scale = scale_factor / zoom;
+        let monitor = ui.window_monitor();
         let mon_key = monitor.map(|m| {
             (
                 m.work_area.w.round() as i32,
@@ -2086,6 +2116,9 @@ impl GitGApp {
 impl App for GitGApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         self.apply_theme(ui);
+        // monitor 就绪的诊断要先打：修法的判别信号就是「monitor ready 先于 zoom applied」，
+        // 两行都在这一个帧路径里产出，顺序写反就把时序说反了。
+        self.log_monitor_ready(ui);
         self.apply_requested_zoom(ui);
         self.clamp_default_size(ui);
         self.log_viewport(ui);
