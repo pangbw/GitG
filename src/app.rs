@@ -1758,6 +1758,18 @@ pub fn window_size_request(requested: Option<(f32, f32)>) -> ((f32, f32), bool) 
     }
 }
 
+/// 本次启动会向 `set_zoom` 下发哪几个值（按顺序）。
+///
+/// 抽出来是为了让「隐式分支**恰好一次** `set_zoom(1.0)`」这条契约能被单测钉住 ——
+/// 契约的结果是「无有效补偿、zoom=1.0」，不是「零次调用」：实测 `set_window_size`
+/// 不会创建窗口，窗口落地依赖 `set_zoom` 的副作用，所以那一次调用不能删。
+pub fn zoom_calls(requested_zoom: Option<f32>, scale_factor: f32) -> Vec<f32> {
+    if let Some(z) = requested_zoom.filter(|z| (z - 1.0).abs() > 0.001) {
+        return vec![z];
+    }
+    vec![auto_zoom_target(scale_factor, requested_zoom).unwrap_or(1.0)]
+}
+
 /// 隐式自适应的缩放目标：未显式请求且 `scale_factor != 1.0` 时补偿 `1/scale_factor`，
 /// 否则 None（不发 set_zoom）。显式请求永远走显式分支，不参与这里的计算。
 ///
@@ -1924,20 +1936,14 @@ impl GitGApp {
     fn apply_requested_zoom(&mut self, ui: &mut Ui<'_>) {
         if !self.zoom_applied {
             self.zoom_applied = true;
-            let explicit = self.requested_zoom.filter(|z| (z - 1.0).abs() > 0.001);
-            if let Some(z) = explicit {
-                self.applied_zoom = Some(z);
-                ui.set_zoom(z);
-            } else {
-                // 隐式路径**无条件调一次 set_zoom**，包括不补偿的 1.0：实测
-                // set_window_size 自己不会让窗口落地，窗口是 set_zoom 的副作用 ——
-                // 不调它时按 pid 枚举只剩辅助窗口。值仍然是 auto_zoom_target 的结果，
-                // 现在恒为 1.0，所以内容不再被摊薄。按 @rust 的裁决**不打专属日志行**：
-                // 证据由通用的 `[gitg] window=… zoom=… applied_zoom=… source=…` 那行给出。
-                let auto = auto_zoom_target(ui.scale_factor(), self.requested_zoom).unwrap_or(1.0);
-                self.applied_zoom = Some(auto);
-                ui.set_zoom(auto);
-            }
+            // 显式与隐式合流成同一次下发：显式用请求值，隐式用 auto_zoom_target
+            // 的结果（现在恒 1.0，即无有效补偿）。隐式那一次**不能省** —— 实测
+            // set_window_size 不会让窗口落地，窗口是 set_zoom 的副作用。
+            // 契约由 zoom_calls 的单测钉住；按 @rust 的裁决不打专属日志行，
+            // 证据由通用的 `[gitg] window=… zoom=… applied_zoom=… source=…` 给出。
+            let z = zoom_calls(self.requested_zoom, ui.scale_factor())[0];
+            self.applied_zoom = Some(z);
+            ui.set_zoom(z);
         }
         if !self.size_applied {
             self.size_applied = true;
@@ -2649,6 +2655,25 @@ mod tests {
     }
 
     #[test]
+    /// 隐式分支恰好一次 `set_zoom(1.0)`；显式分支照办且不叠加。
+    /// 这条钉的是「无有效补偿」，不是「零次调用」—— 窗口靠 set_zoom 落地。
+    #[test]
+    fn zoom_calls_are_exactly_one_and_one_for_the_implicit_path() {
+        // 隐式：恰好一次，值为 1.0（2× / 1.25× / 1× 都一样，因为不补偿）。
+        for scale in [2.0, 1.25, 1.0, 0.5] {
+            let calls = zoom_calls(None, scale);
+            assert_eq!(calls.len(), 1, "scale={scale} 必须恰好下发一次");
+            assert_eq!(calls[0], 1.0, "scale={scale} 的值必须是 1.0");
+        }
+        // 显式写 1.0 等于没请求，仍然走隐式那一次 1.0。
+        assert_eq!(zoom_calls(Some(1.0), 2.0), vec![1.0]);
+        // 显式给了别的值：照办，一次，且不与 scale_factor 叠加成 1/4。
+        for requested in [0.5, 1.5, 2.0] {
+            let calls = zoom_calls(Some(requested), 2.0);
+            assert_eq!(calls, vec![requested], "requested={requested} 必须逐位透传");
+        }
+    }
+
     /// 窗口尺寸真值来源：显式用请求值且不经除法，隐式恰好一次写常量。
     #[test]
     fn window_size_request_uses_constant_only_for_the_implicit_path() {
