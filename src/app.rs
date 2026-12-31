@@ -313,7 +313,7 @@ impl RepoSession {
         self.syncing = true;
         self.syncing_op = Some(SyncOp::Fetch);
         self.sync_progress = None;
-        self.demo_injection.reset();
+        self.demo_injection.begin(self.syncing_op);
         self.index_indicator.percent = None;
         self.handle.fetch();
     }
@@ -322,7 +322,7 @@ impl RepoSession {
         self.syncing = true;
         self.syncing_op = Some(SyncOp::Pull);
         self.sync_progress = None;
-        self.demo_injection.reset();
+        self.demo_injection.begin(self.syncing_op);
         self.index_indicator.percent = None;
         self.handle.pull(strategy);
     }
@@ -338,7 +338,7 @@ impl RepoSession {
         self.syncing = true;
         self.syncing_op = Some(SyncOp::Push);
         self.sync_progress = None;
-        self.demo_injection.reset();
+        self.demo_injection.begin(self.syncing_op);
         self.index_indicator.percent = None;
         self.handle.push(opts);
     }
@@ -347,7 +347,7 @@ impl RepoSession {
         self.syncing = true;
         self.syncing_op = None;
         self.sync_progress = None;
-        self.demo_injection.reset();
+        self.demo_injection.begin(self.syncing_op);
         self.index_indicator.percent = None;
         self.handle.continue_op();
     }
@@ -356,7 +356,7 @@ impl RepoSession {
         self.syncing = true;
         self.syncing_op = None;
         self.sync_progress = None;
-        self.demo_injection.reset();
+        self.demo_injection.begin(self.syncing_op);
         self.index_indicator.percent = None;
         self.handle.abort_op();
     }
@@ -365,7 +365,7 @@ impl RepoSession {
         self.syncing = true;
         self.syncing_op = None;
         self.sync_progress = None;
-        self.demo_injection.reset();
+        self.demo_injection.begin(self.syncing_op);
         self.index_indicator.percent = None;
         self.handle.checkout_branch(branch.to_string());
     }
@@ -374,7 +374,7 @@ impl RepoSession {
         self.syncing = true;
         self.syncing_op = None;
         self.sync_progress = None;
-        self.demo_injection.reset();
+        self.demo_injection.begin(self.syncing_op);
         self.index_indicator.percent = None;
         self.handle.merge(branch.to_string());
     }
@@ -383,7 +383,7 @@ impl RepoSession {
         self.syncing = true;
         self.syncing_op = None;
         self.sync_progress = None;
-        self.demo_injection.reset();
+        self.demo_injection.begin(self.syncing_op);
         self.index_indicator.percent = None;
         self.handle.rebase(onto.to_string());
     }
@@ -392,7 +392,7 @@ impl RepoSession {
         self.syncing = true;
         self.syncing_op = Some(SyncOp::Pull);
         self.sync_progress = None;
-        self.demo_injection.reset();
+        self.demo_injection.begin(self.syncing_op);
         self.index_indicator.percent = None;
         self.handle.pull_branch(branch.to_string());
     }
@@ -401,7 +401,7 @@ impl RepoSession {
         self.syncing = true;
         self.syncing_op = Some(SyncOp::Push);
         self.sync_progress = None;
-        self.demo_injection.reset();
+        self.demo_injection.begin(self.syncing_op);
         self.index_indicator.percent = None;
         self.handle
             .push_branch(branch.to_string(), force_with_lease);
@@ -1927,14 +1927,31 @@ impl GitGApp {
     }
 
     /// `GITG_DEMO_PROGRESS=<n>` 开启时，在 UI 侧合成进度，验证同步条链路。
-    fn advance_demo_progress(&mut self) {
+    /// 返回距离下一步的等待时间，用来保证空闲时也有帧可画。
+    fn advance_demo_progress(&mut self, ui: &mut Ui<'_>) {
+        let trace = crate::git::git2_engine::trace_progress_enabled();
+        let mut next: Option<std::time::Duration> = None;
         for session in &mut self.repos {
-            if let Some(progress) = session
-                .demo_injection
-                .current(session.syncing, session.syncing_op)
-            {
+            while let Some(progress) = session.demo_injection.current() {
+                if trace {
+                    eprintln!(
+                        "[gitg] demo progress inject op={:?} stage={} done={} total={}",
+                        progress.op,
+                        progress.stage,
+                        progress.done,
+                        progress.total.unwrap_or(0)
+                    );
+                }
                 session.sync_progress = Some(progress);
             }
+            if session.demo_injection.active() {
+                if let Some(wait) = session.demo_injection.until_next_step() {
+                    next = Some(next.map_or(wait, |current| current.min(wait)));
+                }
+            }
+        }
+        if let Some(wait) = next {
+            ui.request_repaint_after(wait);
         }
     }
 }
@@ -1946,7 +1963,7 @@ impl App for GitGApp {
         self.clamp_default_size(ui);
         self.log_viewport(ui);
         self.process_events();
-        self.advance_demo_progress();
+        self.advance_demo_progress(ui);
         self.handle_dropped_files(ui);
 
         let focused = ui.window_focused();
