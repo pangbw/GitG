@@ -10,7 +10,7 @@ use cpui::{Appearance, Options, Theme};
 /// 禁用态不透明度。CPUI 默认 0.5，在暗色主题下把主色按钮的文字压到
 /// 与底色几乎同亮度（设计师量到 `#2d518d` 配暗蓝灰文字）。禁用态本身保持置灰，
 /// 只把这一档提亮，让「不可点」仍然读得出来。
-pub const DISABLED_OPACITY: f32 = 0.9;
+pub const DISABLED_OPACITY: f32 = 0.7;
 
 /// 把主题的禁用态不透明度提到 `DISABLED_OPACITY`。
 ///
