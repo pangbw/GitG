@@ -996,6 +996,8 @@ pub struct GitGApp {
     pub size_source: Option<&'static str>,
     /// 是否已经对默认尺寸做过工作区收缩（只做一次）。
     pub size_clamped: bool,
+    /// 实际交给 set_zoom 的值，仅用于启动日志区分显式与自适应。
+    pub applied_zoom: Option<f32>,
 }
 
 impl GitGApp {
@@ -1740,6 +1742,24 @@ pub fn validate_zoom(raw: &str) -> Option<f32> {
 
 /// 解析界面缩放：命令行 --zoom <f> 优先于环境变量 GITG_ZOOM，都没有返回 (1.0, "default")。
 /// 取值必须落在 0.25..=2.0，非法值（越界、NaN、inf、非数字）忽略并 warning，回落到下一来源。
+/// 隐式自适应的缩放目标：未显式请求且 `scale_factor != 1.0` 时补偿 `1/scale_factor`，
+/// 否则 None（不发 set_zoom）。显式请求永远走显式分支，不参与这里的计算。
+///
+/// 与 clamp / size 同一条规则：**隐式适应、显式优先**。`scale_factor` 是 OS 直接上报的，
+/// 不是可见区启发式，所以不违背 P0-2 当初「拒绝自动推断」的决定。
+pub fn auto_zoom_target(scale_factor: f32, requested: Option<f32>) -> Option<f32> {
+    if requested.is_some_and(|z| (z - 1.0).abs() > 0.001) {
+        return None;
+    }
+    if !(scale_factor.is_finite() && scale_factor > 0.01) {
+        return None;
+    }
+    if (scale_factor - 1.0).abs() <= 0.001 {
+        return None;
+    }
+    Some(1.0 / scale_factor)
+}
+
 pub fn parse_zoom_setting(args: &[String], env_value: Option<&str>) -> (f32, &'static str) {
     let mut flag_raw: Option<&str> = None;
     let mut i = 0;
@@ -1868,10 +1888,19 @@ impl GitGApp {
     fn apply_requested_zoom(&mut self, ui: &mut Ui<'_>) {
         if !self.zoom_applied {
             self.zoom_applied = true;
-            if let Some(z) = self.requested_zoom
-                && (z - 1.0).abs() > 0.001
-            {
+            let explicit = self.requested_zoom.filter(|z| (z - 1.0).abs() > 0.001);
+            if let Some(z) = explicit {
+                self.applied_zoom = Some(z);
                 ui.set_zoom(z);
+            } else if let Some(auto) = auto_zoom_target(ui.scale_factor(), self.requested_zoom) {
+                // 隐式自适应：Windows 200% 这类环境下不补偿的话，UI 按 2× 排版而窗口
+                // 还是 1100×720，左栏会被挤出去。WSLg 侧 scale_factor=1.0 不触发。
+                self.applied_zoom = Some(auto);
+                ui.set_zoom(auto);
+                eprintln!(
+                    "[gitg] auto zoom 1.00 -> {auto:.2} (scale_factor={:.2} source=none)",
+                    ui.scale_factor()
+                );
             }
         }
         if !self.size_applied {
@@ -1933,7 +1962,7 @@ impl GitGApp {
         let (req_w, req_h) = self.requested_size.unwrap_or((1100.0, 720.0));
         eprintln!(
             "[gitg] window={w:.0}x{h:.0} scale_factor={scale_factor:.2} display_scale={display_scale:.2} zoom={zoom:.2} applied_zoom={:.2} source={} requested_size={req_w:.0}x{req_h:.0} size_source={} monitor={mon_key:?}",
-            self.requested_zoom.unwrap_or(1.0),
+            self.applied_zoom.unwrap_or(1.0),
             self.zoom_source.unwrap_or("default"),
             self.size_source.unwrap_or("default")
         );
@@ -2537,6 +2566,26 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn auto_zoom_compensates_only_when_nothing_was_requested() {
+        // Windows 200%：不补偿就 2× 排版挤掉左栏。
+        assert_eq!(auto_zoom_target(2.0, None), Some(0.5));
+        assert_eq!(auto_zoom_target(1.25, None), Some(0.8));
+        assert_eq!(auto_zoom_target(1.5, None), Some(1.0 / 1.5));
+        // WSLg（scale_factor=1.0）不触发，出图路径零影响。
+        assert_eq!(auto_zoom_target(1.0, None), None);
+        // 显式请求优先，且不与自适应叠加。
+        assert_eq!(auto_zoom_target(2.0, Some(0.75)), None);
+        assert_eq!(auto_zoom_target(2.0, Some(1.5)), None);
+        // 显式写了 1.0 等于没请求，仍然自适应。
+        assert_eq!(auto_zoom_target(2.0, Some(1.0)), Some(0.5));
+        // 坏值不 panic。
+        assert_eq!(auto_zoom_target(0.0, None), None);
+        assert_eq!(auto_zoom_target(-2.0, None), None);
+        assert!(auto_zoom_target(f32::NAN, None).is_none());
+        assert!(auto_zoom_target(f32::INFINITY, None).is_none());
+    }
+
     fn validate_zoom_accepts_only_spec_range() {
         assert_eq!(validate_zoom("0.5"), Some(0.5));
         assert_eq!(validate_zoom(" 1.25 "), Some(1.25));
