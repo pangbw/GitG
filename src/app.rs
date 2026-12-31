@@ -179,15 +179,13 @@ pub fn index_indicator_state(
     min_spin_until: Option<Instant>,
     last_done_at: Option<Instant>,
 ) -> IndexIndicatorState {
-    let active = active_until
-        .is_some_and(|at| now.saturating_duration_since(at) < INDEX_ACTIVE_WINDOW);
+    let active =
+        active_until.is_some_and(|at| now.saturating_duration_since(at) < INDEX_ACTIVE_WINDOW);
     let spinning = min_spin_until.is_some_and(|until| now < until);
     if active || spinning {
         return IndexIndicatorState::Indexing;
     }
-    if last_done_at
-        .is_some_and(|at| now.saturating_duration_since(at) < INDEX_DONE_WINDOW)
-    {
+    if last_done_at.is_some_and(|at| now.saturating_duration_since(at) < INDEX_DONE_WINDOW) {
         return IndexIndicatorState::Done;
     }
     IndexIndicatorState::Idle
@@ -372,7 +370,8 @@ impl RepoSession {
         self.syncing_op = Some(SyncOp::Push);
         self.sync_progress = None;
         self.index_indicator.percent = None;
-        self.handle.push_branch(branch.to_string(), force_with_lease);
+        self.handle
+            .push_branch(branch.to_string(), force_with_lease);
     }
 }
 
@@ -433,9 +432,10 @@ pub enum PushEntry {
 /// 从 snapshot head 获取当前分支名，回退到仓库 metadata。
 pub fn current_branch_name(session: &RepoSession) -> Option<String> {
     if let Some(snapshot) = session.snapshot.as_ref()
-        && let HeadState::Normal { branch, .. } = &snapshot.head {
-            return Some(branch.clone());
-        }
+        && let HeadState::Normal { branch, .. } = &snapshot.head
+    {
+        return Some(branch.clone());
+    }
     if let Some(meta) = &session.meta {
         if let Some(branch) = meta
             .branches
@@ -448,9 +448,10 @@ pub fn current_branch_name(session: &RepoSession) -> Option<String> {
             .worktrees
             .iter()
             .find(|worktree| worktree.is_current || worktree.path == session.path)
-            && let Some(branch) = worktree.branch.as_deref().filter(|name| !name.is_empty()) {
-                return Some(branch.to_string());
-            }
+            && let Some(branch) = worktree.branch.as_deref().filter(|name| !name.is_empty())
+        {
+            return Some(branch.to_string());
+        }
     }
     None
 }
@@ -467,9 +468,9 @@ pub fn current_upstream(session: &RepoSession) -> Option<String> {
             .as_deref()
             .map(str::trim)
             .filter(|upstream| !upstream.is_empty())
-        {
-            return Some(upstream.to_string());
-        }
+    {
+        return Some(upstream.to_string());
+    }
     if let Some(branch) = meta
         .branches
         .iter()
@@ -479,9 +480,9 @@ pub fn current_upstream(session: &RepoSession) -> Option<String> {
             .as_deref()
             .map(str::trim)
             .filter(|upstream| !upstream.is_empty())
-        {
-            return Some(upstream.to_string());
-        }
+    {
+        return Some(upstream.to_string());
+    }
     None
 }
 
@@ -576,9 +577,7 @@ pub fn pick_sync_bar(session: &RepoSession) -> SyncBarState {
 /// push 被拒时 sync bar 的文本。
 pub fn rejected_sync_text(branch: &str, remote_ahead: Option<usize>) -> String {
     match remote_ahead {
-        Some(count) => format!(
-            "⚠ 推送被拒（非快进）· origin/{branch} 有 {count} 个本地没有的提交"
-        ),
+        Some(count) => format!("⚠ 推送被拒（非快进）· origin/{branch} 有 {count} 个本地没有的提交"),
         None => format!("⚠ 推送被拒（非快进）· origin/{branch} 远端有新提交"),
     }
 }
@@ -590,9 +589,7 @@ pub fn merge_sync_text(source: &str, target: &str, conflicts: usize) -> String {
             "合并中 · {source} → {target} · 还有 {conflicts} 个冲突未解决 — 在外部编辑器解决并标记已解决后，再点『继续合并』"
         )
     } else {
-        format!(
-            "合并中 · {source} → {target} · 冲突已全部标记为已解决，可以继续"
-        )
+        format!("合并中 · {source} → {target} · 冲突已全部标记为已解决，可以继续")
     }
 }
 
@@ -793,10 +790,7 @@ pub fn build_badge_menu(
                 "无上游".to_string()
             };
             let push_hint = if has_upstream {
-                format!(
-                    "↑{}",
-                    branch_info.and_then(|info| info.ahead).unwrap_or(0)
-                )
+                format!("↑{}", branch_info.and_then(|info| info.ahead).unwrap_or(0))
             } else {
                 "首次设上游".to_string()
             };
@@ -869,11 +863,7 @@ pub fn build_badge_menu(
 }
 
 /// 在活动会话上执行徽标菜单操作。
-pub fn execute_badge_action(
-    session: &mut RepoSession,
-    action: BadgeMenuAction,
-    ref_name: &str,
-) {
+pub fn execute_badge_action(session: &mut RepoSession, action: BadgeMenuAction, ref_name: &str) {
     match action {
         BadgeMenuAction::Checkout => session.start_checkout(ref_name),
         BadgeMenuAction::Pull => session.start_pull_branch(ref_name),
@@ -1004,9 +994,7 @@ impl GitGApp {
     /// 打开仓库并启动其 worker，请求 snapshot、图数据与 meta。
     pub fn open_session(path: &Path) -> Result<RepoSession, crate::git::GitError> {
         let (handle, events) = crate::git::open_repo_worker(path)?;
-        let canonical = path
-            .canonicalize()
-            .unwrap_or_else(|_| path.to_path_buf());
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         let name = canonical
             .file_name()
             .and_then(|name| name.to_str())
@@ -1049,7 +1037,11 @@ impl GitGApp {
     /// 在新会话或现有会话中打开 `path` 并将其设为活动。
     pub fn open_repo(&mut self, path: &Path) -> Result<usize, crate::git::GitError> {
         let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        if let Some(index) = self.repos.iter().position(|session| session.path == canonical) {
+        if let Some(index) = self
+            .repos
+            .iter()
+            .position(|session| session.path == canonical)
+        {
             self.activate_repo(index);
             self.remember_recent(&canonical);
             return Ok(index);
@@ -1074,9 +1066,10 @@ impl GitGApp {
     /// 从最近列表中移除路径（并持久化该变更）。
     pub fn remove_recent(&mut self, path: &Path) {
         if crate::recent::remove_recent(&mut self.recent, path)
-            && let Some(file) = &self.recent_path {
-                let _ = crate::recent::save_recent(file, &self.recent);
-            }
+            && let Some(file) = &self.recent_path
+        {
+            let _ = crate::recent::save_recent(file, &self.recent);
+        }
     }
 
     /// 关闭位于 `index` 的仓库会话，并关闭其 worker。
@@ -1098,10 +1091,13 @@ impl GitGApp {
         } else if was_active {
             self.active = self.active.min(self.repos.len() - 1);
             if let Some(session) = self.repos.get_mut(self.active)
-                && !session.worker_dead && session.pending_meta.is_none() && !session.syncing {
-                    session.request_snapshot();
-                    session.request_meta();
-                }
+                && !session.worker_dead
+                && session.pending_meta.is_none()
+                && !session.syncing
+            {
+                session.request_snapshot();
+                session.request_meta();
+            }
         }
     }
 
@@ -1176,7 +1172,12 @@ impl GitGApp {
 
     /// 通过与提交按钮相同的路径发送提交请求。
     pub fn submit_commit(&mut self) -> bool {
-        let Self { repos, active, view, .. } = self;
+        let Self {
+            repos,
+            active,
+            view,
+            ..
+        } = self;
         let Some(session) = repos.get(*active) else {
             return false;
         };
@@ -1227,7 +1228,12 @@ impl GitGApp {
     }
 
     fn process_events(&mut self) {
-        let Self { repos, active, view, .. } = self;
+        let Self {
+            repos,
+            active,
+            view,
+            ..
+        } = self;
         let active_index = *active;
 
         for (index, session) in repos.iter_mut().enumerate() {
@@ -1239,9 +1245,8 @@ impl GitGApp {
                 match event {
                     RepoEvent::Snapshot { r#gen, snapshot } => {
                         let old_head = session.snapshot.as_ref().map(|old| old.head.clone());
-                        let head_changed = old_head
-                            .as_ref()
-                            .is_some_and(|head| head != &snapshot.head);
+                        let head_changed =
+                            old_head.as_ref().is_some_and(|head| head != &snapshot.head);
                         let head_state = snapshot.head.clone();
                         let conflict_paths: Vec<PathBuf> = snapshot
                             .conflicts
@@ -1263,30 +1268,30 @@ impl GitGApp {
                             repair_view_rows(view, &rows);
                             repair_current_object(view, &rows);
                             if view.current_object.is_none()
-                                && let HeadState::Normal { oid, .. } = &head_state {
-                                    view.current_object = Some(CurrentObject::Commit {
-                                        oid: oid.clone(),
+                                && let HeadState::Normal { oid, .. } = &head_state
+                            {
+                                view.current_object =
+                                    Some(CurrentObject::Commit { oid: oid.clone() });
+                            }
+                            if let Some(first_conflict) = conflict_paths.first()
+                                && !session.conflict_autoselect_done
+                            {
+                                let eligible = matches!(
+                                    view.current_object,
+                                    None | Some(CurrentObject::Commit { .. })
+                                );
+                                if eligible && view.selected.is_none() {
+                                    view.selected = Some(RowKey {
+                                        section: ListSection::Conflict,
+                                        path: first_conflict.clone(),
+                                    });
+                                    view.current_object = Some(CurrentObject::Change {
+                                        section: ListSection::Conflict,
+                                        path: first_conflict.clone(),
                                     });
                                 }
-                            if let Some(first_conflict) = conflict_paths.first()
-                                && !session.conflict_autoselect_done {
-                                    let eligible = matches!(
-                                        view.current_object,
-                                        None | Some(CurrentObject::Commit { .. })
-                                    );
-                                    if eligible && view.selected.is_none() {
-                                        view.selected = Some(RowKey {
-                                            section: ListSection::Conflict,
-                                            path: first_conflict.clone(),
-                                        });
-                                        view.current_object =
-                                            Some(CurrentObject::Change {
-                                                section: ListSection::Conflict,
-                                                path: first_conflict.clone(),
-                                            });
-                                    }
-                                    session.conflict_autoselect_done = true;
-                                }
+                                session.conflict_autoselect_done = true;
+                            }
                         }
                         if head_changed {
                             if is_active {
@@ -1320,10 +1325,11 @@ impl GitGApp {
                                     .map(|oid| CurrentObject::Commit { oid });
                             }
                             if view.current_object.is_none()
-                                && let Some(oid) = &view.selected_commit {
-                                    view.current_object =
-                                        Some(CurrentObject::Commit { oid: oid.clone() });
-                                }
+                                && let Some(oid) = &view.selected_commit
+                            {
+                                view.current_object =
+                                    Some(CurrentObject::Commit { oid: oid.clone() });
+                            }
                         }
                     }
                     RepoEvent::Meta { result, .. } => {
@@ -1444,9 +1450,7 @@ impl GitGApp {
                                         .as_ref()
                                         .map(|snapshot| &snapshot.head)
                                     {
-                                        Some(HeadState::Normal { branch, .. }) => {
-                                            branch.clone()
-                                        }
+                                        Some(HeadState::Normal { branch, .. }) => branch.clone(),
                                         Some(HeadState::Detached { .. })
                                         | Some(HeadState::Unborn)
                                         | None => "HEAD".to_string(),
@@ -1457,10 +1461,7 @@ impl GitGApp {
                                     )));
                                 }
                             }
-                            (
-                                OpKind::Push | OpKind::PushBranch,
-                                Ok(OpOutcome::Push(outcome)),
-                            ) => {
+                            (OpKind::Push | OpKind::PushBranch, Ok(OpOutcome::Push(outcome))) => {
                                 match outcome {
                                     PushOutcome::Pushed | PushOutcome::UpToDate => {
                                         session.push_rejected = None;
@@ -1470,30 +1471,25 @@ impl GitGApp {
                                     }
                                     PushOutcome::AuthFailed => {
                                         if is_active {
-                                            view.toast =
-                                                Some(Toast::error("推送失败：认证失败"));
+                                            view.toast = Some(Toast::error("推送失败：认证失败"));
                                         }
                                     }
                                 }
                             }
-                            (
-                                OpKind::Fetch | OpKind::Pull | OpKind::PullBranch,
-                                Ok(_outcome),
-                            ) => {
+                            (OpKind::Fetch | OpKind::Pull | OpKind::PullBranch, Ok(_outcome)) => {
                                 session.push_rejected = None;
                             }
                             (op, Ok(_outcome)) => {
                                 if is_active
                                     && matches!(op, OpKind::Stage | OpKind::Unstage)
-                                    && let Some(snapshot) = &session.snapshot {
-                                        let rows = flatten_rows(snapshot);
-                                        if let Some(focus) = view.focus.as_ref() {
-                                            view.selected =
-                                                space_target_after_stage(&rows, focus);
-                                            view.current_object =
-                                                current_object_from_selection(view);
-                                        }
+                                    && let Some(snapshot) = &session.snapshot
+                                {
+                                    let rows = flatten_rows(snapshot);
+                                    if let Some(focus) = view.focus.as_ref() {
+                                        view.selected = space_target_after_stage(&rows, focus);
+                                        view.current_object = current_object_from_selection(view);
                                     }
+                                }
                             }
                             (_, Err(err)) => {
                                 view.toast = Some(Toast::error(err.user_message));
@@ -1511,7 +1507,12 @@ impl GitGApp {
     }
 
     fn sync_drawer_requests(&mut self) {
-        let Self { repos, active, view, .. } = self;
+        let Self {
+            repos,
+            active,
+            view,
+            ..
+        } = self;
         let Some(session) = repos.get_mut(*active) else {
             return;
         };
@@ -1533,12 +1534,12 @@ impl GitGApp {
 
                 match &session.detail {
                     Some(detail) => {
-                        let file_valid = view.commit_file.as_ref().is_some_and(|path| {
-                            detail.files.iter().any(|file| file.path == *path)
-                        });
+                        let file_valid = view
+                            .commit_file
+                            .as_ref()
+                            .is_some_and(|path| detail.files.iter().any(|file| file.path == *path));
                         if !file_valid {
-                            view.commit_file =
-                                detail.files.first().map(|file| file.path.clone());
+                            view.commit_file = detail.files.first().map(|file| file.path.clone());
                         }
                         session.drawer_file = view.commit_file.clone();
                         match view.commit_file.clone() {
@@ -1572,9 +1573,7 @@ impl GitGApp {
                     session.drawer_diff_key = Some(key);
                     session.drawer_diff = None;
                     session.drawer_file = Some(path.clone());
-                    session
-                        .handle
-                        .diff(path, diff_area_for_section(section));
+                    session.handle.diff(path, diff_area_for_section(section));
                 }
             }
             None => {
@@ -1624,9 +1623,10 @@ impl GitGApp {
         // 即使提交文本域拥有焦点，手动刷新仍然有效。
         if (ui.take_key(Key::F5) || ui.shortcut_pressed(Shortcut::new('r').ctrl()))
             && let Some(session) = self.current_mut()
-                && !session.worker_dead {
-                    session.refresh();
-                }
+            && !session.worker_dead
+        {
+            session.refresh();
+        }
 
         if self.is_editing() {
             return;
@@ -1664,20 +1664,20 @@ impl GitGApp {
 
         if ui.take_key(Key::Space)
             && let Some(focus) = self.view.focus.clone()
-                && let Some(row) = rows.iter().find(|row| row_matches(row, &focus)) {
-                    match row.section {
-                        ListSection::Conflict => {
-                            self.view.toast =
-                                Some(Toast::info("冲突文件请先解决冲突"));
-                        }
-                        ListSection::Staged => {
-                            handle.unstage(row.path.clone());
-                        }
-                        ListSection::Unstaged => {
-                            handle.stage(row.path.clone());
-                        }
-                    }
+            && let Some(row) = rows.iter().find(|row| row_matches(row, &focus))
+        {
+            match row.section {
+                ListSection::Conflict => {
+                    self.view.toast = Some(Toast::info("冲突文件请先解决冲突"));
                 }
+                ListSection::Staged => {
+                    handle.unstage(row.path.clone());
+                }
+                ListSection::Unstaged => {
+                    handle.stage(row.path.clone());
+                }
+            }
+        }
     }
 }
 
@@ -1731,7 +1731,10 @@ pub fn parse_zoom_setting(args: &[String], env_value: Option<&str>) -> (f32, &'s
 
 /// 解析窗口初始逻辑尺寸：命令行 `--size WxH` 优先，其次环境变量 `GITG_SIZE`，只认小写 x 分隔。
 /// 非法值打印 warning 并回落到下一来源；都没有返回 (None, "default")，使用默认 1100×720。
-pub fn parse_size_setting(args: &[String], env_value: Option<&str>) -> (Option<(f32, f32)>, &'static str) {
+pub fn parse_size_setting(
+    args: &[String],
+    env_value: Option<&str>,
+) -> (Option<(f32, f32)>, &'static str) {
     let mut flag_raw: Option<&str> = None;
     let mut i = 0;
     while i < args.len() {
@@ -1780,7 +1783,12 @@ fn parse_size_value(raw: &str) -> Option<(f32, f32)> {
 }
 
 /// 未显式指定尺寸时，把默认窗口尺寸收缩到显示器工作区内；无需收缩返回 None。
-pub fn clamp_default_size(window_w: f32, window_h: f32, work_w: f32, work_h: f32) -> Option<(f32, f32)> {
+pub fn clamp_default_size(
+    window_w: f32,
+    window_h: f32,
+    work_w: f32,
+    work_h: f32,
+) -> Option<(f32, f32)> {
     let max_w = (work_w - 8.0).max(320.0);
     let max_h = (work_h - 32.0).max(240.0);
     if window_w > max_w || window_h > max_h {
@@ -1908,9 +1916,10 @@ impl App for GitGApp {
         }
 
         if let Some(toast) = &self.view.toast
-            && toast.at.elapsed() >= TOAST_DURATION {
-                self.view.toast = None;
-            }
+            && toast.at.elapsed() >= TOAST_DURATION
+        {
+            self.view.toast = None;
+        }
 
         self.handle_keyboard(ui);
         self.sync_drawer_requests();
@@ -2418,7 +2427,10 @@ mod tests {
         repair_view_rows(&mut view, &rows);
         assert!(view.selected.is_none());
         assert_eq!(view.focus, Some(key(ListSection::Staged, "both.txt")));
-        assert_eq!(view.hover, Some(key(ListSection::Unstaged, "untracked.txt")));
+        assert_eq!(
+            view.hover,
+            Some(key(ListSection::Unstaged, "untracked.txt"))
+        );
     }
 
     fn test_fonts() -> cpui::FontSet {
@@ -2470,29 +2482,56 @@ mod tests {
         // 工作区足够大：不收缩。
         assert_eq!(clamp_default_size(1100.0, 720.0, 1440.0, 900.0), None);
         // 1366×768 @125%（逻辑工作区 1093×614）：默认 1100×720 超界 -> 收缩。
-        assert_eq!(clamp_default_size(1100.0, 720.0, 1093.0, 614.0), Some((1085.0, 582.0)));
+        assert_eq!(
+            clamp_default_size(1100.0, 720.0, 1093.0, 614.0),
+            Some((1085.0, 582.0))
+        );
         // 只有高度超界。
-        assert_eq!(clamp_default_size(900.0, 720.0, 1440.0, 600.0), Some((900.0, 568.0)));
+        assert_eq!(
+            clamp_default_size(900.0, 720.0, 1440.0, 600.0),
+            Some((900.0, 568.0))
+        );
     }
 
     #[test]
     fn parse_size_setting_handles_flags_env_and_invalid() {
         let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(parse_size_setting(&a(&["--size", "1138x779", "/repo"]), None), (Some((1138.0, 779.0)), "flag"));
-        assert_eq!(parse_size_setting(&a(&["--size=1200x800"]), None), (Some((1200.0, 800.0)), "flag"));
-        assert_eq!(parse_size_setting(&a(&["/repo"]), Some("1138x779")), (Some((1138.0, 779.0)), "env"));
+        assert_eq!(
+            parse_size_setting(&a(&["--size", "1138x779", "/repo"]), None),
+            (Some((1138.0, 779.0)), "flag")
+        );
+        assert_eq!(
+            parse_size_setting(&a(&["--size=1200x800"]), None),
+            (Some((1200.0, 800.0)), "flag")
+        );
+        assert_eq!(
+            parse_size_setting(&a(&["/repo"]), Some("1138x779")),
+            (Some((1138.0, 779.0)), "env")
+        );
         assert_eq!(parse_size_setting(&a(&["/repo"]), None), (None, "default"));
         // 只认小写 x；非法值回退到下一来源。
-        assert_eq!(parse_size_setting(&a(&["--size", "1200X800"]), None), (None, "default"));
-        assert_eq!(parse_size_setting(&a(&["--size", "bad"]), Some("1138x779")), (Some((1138.0, 779.0)), "env"));
+        assert_eq!(
+            parse_size_setting(&a(&["--size", "1200X800"]), None),
+            (None, "default")
+        );
+        assert_eq!(
+            parse_size_setting(&a(&["--size", "bad"]), Some("1138x779")),
+            (Some((1138.0, 779.0)), "env")
+        );
         assert_eq!(parse_size_setting(&[], Some("abc")), (None, "default"));
     }
 
     #[test]
     fn first_positional_arg_skips_zoom_and_size_values() {
         let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(first_positional_arg(&a(&["--zoom", "0.5", "/repo"])), Some("/repo"));
-        assert_eq!(first_positional_arg(&a(&["--size", "1138x779", "/repo"])), Some("/repo"));
+        assert_eq!(
+            first_positional_arg(&a(&["--zoom", "0.5", "/repo"])),
+            Some("/repo")
+        );
+        assert_eq!(
+            first_positional_arg(&a(&["--size", "1138x779", "/repo"])),
+            Some("/repo")
+        );
         assert_eq!(first_positional_arg(&a(&["/repo"])), Some("/repo"));
         assert_eq!(first_positional_arg(&a(&["--zoom=0.5"])), None);
     }
@@ -2501,23 +2540,47 @@ mod tests {
     fn parse_zoom_setting_prefers_flag_then_env_then_default() {
         let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         // 命令行 --zoom 优先于环境变量。
-        assert_eq!(parse_zoom_setting(&a(&["--zoom", "0.5", "/repo"]), Some("2")), (0.5, "flag"));
+        assert_eq!(
+            parse_zoom_setting(&a(&["--zoom", "0.5", "/repo"]), Some("2")),
+            (0.5, "flag")
+        );
         // --zoom=0.75 形式。
-        assert_eq!(parse_zoom_setting(&a(&["--zoom=0.75"]), None), (0.75, "flag"));
+        assert_eq!(
+            parse_zoom_setting(&a(&["--zoom=0.75"]), None),
+            (0.75, "flag")
+        );
         // 只有环境变量。
-        assert_eq!(parse_zoom_setting(&a(&["/repo"]), Some("0.5")), (0.5, "env"));
+        assert_eq!(
+            parse_zoom_setting(&a(&["/repo"]), Some("0.5")),
+            (0.5, "env")
+        );
         // 都没有 -> 1.0 / default。
         assert_eq!(parse_zoom_setting(&a(&["/repo"]), None), (1.0, "default"));
         // 命令行非法 -> 忽略并回落到环境变量。
-        assert_eq!(parse_zoom_setting(&a(&["--zoom", "0", "/repo"]), Some("0.5")), (0.5, "env"));
+        assert_eq!(
+            parse_zoom_setting(&a(&["--zoom", "0", "/repo"]), Some("0.5")),
+            (0.5, "env")
+        );
         // 越界/NaN/inf 都忽略 -> default。
-        assert_eq!(parse_zoom_setting(&a(&["/repo"]), Some("NaN")), (1.0, "default"));
-        assert_eq!(parse_zoom_setting(&a(&["/repo"]), Some("inf")), (1.0, "default"));
-        assert_eq!(parse_zoom_setting(&a(&["--zoom", "abc"]), None), (1.0, "default"));
+        assert_eq!(
+            parse_zoom_setting(&a(&["/repo"]), Some("NaN")),
+            (1.0, "default")
+        );
+        assert_eq!(
+            parse_zoom_setting(&a(&["/repo"]), Some("inf")),
+            (1.0, "default")
+        );
+        assert_eq!(
+            parse_zoom_setting(&a(&["--zoom", "abc"]), None),
+            (1.0, "default")
+        );
         assert_eq!(parse_zoom_setting(&a(&[]), Some("10")), (1.0, "default"));
         assert_eq!(parse_zoom_setting(&a(&[]), Some("0.1")), (1.0, "default"));
         // 位置参数：跳过 --zoom 及其值。
-        assert_eq!(first_positional_arg(&a(&["--zoom", "0.5", "/repo"])), Some("/repo"));
+        assert_eq!(
+            first_positional_arg(&a(&["--zoom", "0.5", "/repo"])),
+            Some("/repo")
+        );
         assert_eq!(first_positional_arg(&a(&["/repo"])), Some("/repo"));
         assert_eq!(first_positional_arg(&a(&["--zoom=0.5"])), None);
     }
@@ -2531,9 +2594,8 @@ mod tests {
         let mut ctx = Context::new(Theme::dark());
 
         wait_for(&mut ctx, &mut target, &mut app, |app| {
-            app.current().is_some_and(|session| {
-                session.snapshot.is_some() && !session.file_stats.is_empty()
-            })
+            app.current()
+                .is_some_and(|session| session.snapshot.is_some() && !session.file_stats.is_empty())
         });
 
         let stats = app.current().unwrap().file_stats.clone();
@@ -2663,7 +2725,10 @@ mod tests {
             commit_button_state(&conflict, ""),
             Err(CommitBlock::Conflict)
         );
-        assert_eq!(commit_button_state(&conflict, "msg"), Err(CommitBlock::Conflict));
+        assert_eq!(
+            commit_button_state(&conflict, "msg"),
+            Err(CommitBlock::Conflict)
+        );
 
         // 空/空白消息会阻止。
         let staged = Snapshot::new(
@@ -2774,15 +2839,9 @@ mod tests {
         });
 
         let path = PathBuf::from("tracked.txt");
-        app.current()
-            .unwrap()
-            .handle
-            .stage(path.clone());
+        app.current().unwrap().handle.stage(path.clone());
         wait_for_snapshot(&mut ctx, &mut target, &mut app, |snapshot| {
-            snapshot
-                .entries
-                .iter()
-                .any(|entry| entry.staged.is_some())
+            snapshot.entries.iter().any(|entry| entry.staged.is_some())
         });
 
         app.view.commit_message = "test: first".to_string();
@@ -2826,15 +2885,9 @@ mod tests {
         });
 
         let path = PathBuf::from("first.txt");
-        app.current()
-            .unwrap()
-            .handle
-            .stage(path.clone());
+        app.current().unwrap().handle.stage(path.clone());
         wait_for_snapshot(&mut ctx, &mut target, &mut app, |snapshot| {
-            snapshot
-                .entries
-                .iter()
-                .any(|entry| entry.staged.is_some())
+            snapshot.entries.iter().any(|entry| entry.staged.is_some())
         });
 
         app.view.commit_message = "test: first".to_string();
@@ -2885,10 +2938,7 @@ mod tests {
             .handle
             .stage(PathBuf::from("tracked.txt"));
         wait_for_snapshot(&mut ctx, &mut target, &mut app, |snapshot| {
-            snapshot
-                .entries
-                .iter()
-                .any(|entry| entry.staged.is_some())
+            snapshot.entries.iter().any(|entry| entry.staged.is_some())
         });
 
         app.view.commit_message = "test: shortcut".to_string();
@@ -2986,7 +3036,10 @@ mod tests {
             session.snapshot.as_ref().map(|snapshot| &snapshot.head),
             Some(HeadState::Normal { oid, .. }) if oid == &head_hash
         ));
-        assert_eq!(app.view.selected_commit.as_deref(), Some(head_hash.as_str()));
+        assert_eq!(
+            app.view.selected_commit.as_deref(),
+            Some(head_hash.as_str())
+        );
 
         ctx.frame(&mut target, &mut app);
         for session in &app.repos {
@@ -3026,10 +3079,7 @@ mod tests {
             session.snapshot.is_some() && session.graph.len() == 3
         });
         let second_hash = app.current().unwrap().graph[1].hash.clone();
-        assert_ne!(
-            app.current().unwrap().graph[0].hash,
-            second_hash
-        );
+        assert_ne!(app.current().unwrap().graph[0].hash, second_hash);
 
         // Bar B 64 + 分隔条 = 65；main 从 280 sidebar + 1 分隔条 = 281 之后开始。
         // Header 34 + 分隔条 = 35；fixture 留下了 MERGE_HEAD，因此 sync bar 增加
@@ -3042,7 +3092,10 @@ mod tests {
         ctx.input.pointer = Some((x, y));
         ctx.input.released = true;
         ctx.frame(&mut target, &mut app);
-        assert_eq!(app.view.selected_commit.as_deref(), Some(second_hash.as_str()));
+        assert_eq!(
+            app.view.selected_commit.as_deref(),
+            Some(second_hash.as_str())
+        );
 
         for session in &app.repos {
             session.handle.shutdown();
@@ -3335,7 +3388,9 @@ mod tests {
         );
 
         // 冲突优先于 op_state。
-        rebasing.entries.push(status("conflict.txt", None, None, true));
+        rebasing
+            .entries
+            .push(status("conflict.txt", None, None, true));
         assert_eq!(
             commit_button_state(&rebasing, "msg"),
             Err(CommitBlock::Conflict)
@@ -3441,8 +3496,7 @@ mod tests {
         app.current_mut().unwrap().start_fetch();
         assert!(app.current().unwrap().syncing);
         wait_for(&mut ctx, &mut target, &mut app, |app| {
-            app.current().is_some_and(|session| !session.syncing)
-                && app.view.toast.is_some()
+            app.current().is_some_and(|session| !session.syncing) && app.view.toast.is_some()
         });
         let toast = app.view.toast.as_ref().expect("fetch error toast");
         assert_eq!(toast.kind, ToastKind::Error);
@@ -3466,11 +3520,7 @@ mod tests {
         }
     }
 
-    fn test_worktree(
-        branch: &str,
-        path: &Path,
-        upstream: Option<&str>,
-    ) -> WorktreeInfo {
+    fn test_worktree(branch: &str, path: &Path, upstream: Option<&str>) -> WorktreeInfo {
         WorktreeInfo {
             name: "repo".to_string(),
             branch: Some(branch.to_string()),
@@ -3707,8 +3757,12 @@ mod tests {
             .shorthand()
             .expect("branch name")
             .to_string();
-        repo.branch("other", &repo.find_commit(base).expect("base commit"), false)
-            .expect("create branch other");
+        repo.branch(
+            "other",
+            &repo.find_commit(base).expect("base commit"),
+            false,
+        )
+        .expect("create branch other");
 
         write(dir.path(), "conflict.txt", "ours\n");
         commit_all(&repo, "ours");
@@ -3778,10 +3832,7 @@ mod tests {
         wait_for(&mut ctx, &mut target, &mut app, |app| {
             app.current().is_some_and(|session| {
                 session.drawer_diff_key
-                    == Some(diff_key_for_change(
-                        ListSection::Conflict,
-                        &conflict_path,
-                    ))
+                    == Some(diff_key_for_change(ListSection::Conflict, &conflict_path))
                     && session.drawer_diff.is_some()
             })
         });
@@ -3889,8 +3940,7 @@ mod tests {
         assert_eq!(other[3].action, BadgeMenuAction::Merge);
         assert_eq!(other[4].action, BadgeMenuAction::Rebase);
 
-        let no_upstream =
-            build_badge_menu("noup", RefKind::LocalBranch, Some("main"), Some(&meta));
+        let no_upstream = build_badge_menu("noup", RefKind::LocalBranch, Some("main"), Some(&meta));
         let noup_pull = no_upstream
             .iter()
             .find(|item| item.action == BadgeMenuAction::Pull)
@@ -3902,8 +3952,7 @@ mod tests {
         assert_eq!(noup_pull.hint, "无上游");
         assert_eq!(noup_push.hint, "首次设上游");
 
-        let remote =
-            build_badge_menu("origin/main", RefKind::Remote, Some("main"), Some(&meta));
+        let remote = build_badge_menu("origin/main", RefKind::Remote, Some("main"), Some(&meta));
         let labels: Vec<&str> = remote.iter().map(|item| item.label.as_str()).collect();
         assert_eq!(
             labels,
@@ -3916,12 +3965,8 @@ mod tests {
         assert_eq!(remote[0].action, BadgeMenuAction::Fetch);
         assert!(remote.iter().all(|item| item.hint.is_empty()));
 
-        assert!(
-            build_badge_menu("#v1", RefKind::Tag, Some("main"), Some(&meta)).is_empty()
-        );
-        assert!(
-            build_badge_menu("HEAD", RefKind::Head, Some("main"), Some(&meta)).is_empty()
-        );
+        assert!(build_badge_menu("#v1", RefKind::Tag, Some("main"), Some(&meta)).is_empty());
+        assert!(build_badge_menu("HEAD", RefKind::Head, Some("main"), Some(&meta)).is_empty());
     }
 
     #[test]
@@ -4016,7 +4061,10 @@ mod tests {
             Some(HeadState::Normal { branch, .. }) => branch.clone(),
             other => panic!("expected normal head, got {other:?}"),
         };
-        assert_eq!(app.view.selected_commit.as_deref(), Some(head_hash.as_str()));
+        assert_eq!(
+            app.view.selected_commit.as_deref(),
+            Some(head_hash.as_str())
+        );
 
         app.view.badge_menu = Some(BadgeMenuState {
             ref_name: head_branch.clone(),
@@ -4044,11 +4092,17 @@ mod tests {
                 break;
             }
         }
-        assert!(opened, "clicking the local branch badge should open the menu");
+        assert!(
+            opened,
+            "clicking the local branch badge should open the menu"
+        );
         let state = app.view.badge_menu.clone().expect("badge menu state");
         assert_eq!(state.ref_name, head_branch);
         assert_eq!(state.kind, RefKind::LocalBranch);
-        assert_eq!(app.view.selected_commit.as_deref(), Some(head_hash.as_str()));
+        assert_eq!(
+            app.view.selected_commit.as_deref(),
+            Some(head_hash.as_str())
+        );
 
         for session in &app.repos {
             session.handle.shutdown();
@@ -4062,7 +4116,13 @@ mod tests {
 
         assert!(is_auto_rescan_due(later, None, false, false, false));
         assert!(is_auto_rescan_due(later, Some(last), false, false, false));
-        assert!(!is_auto_rescan_due(earlier, Some(last), false, false, false));
+        assert!(!is_auto_rescan_due(
+            earlier,
+            Some(last),
+            false,
+            false,
+            false
+        ));
         assert!(!is_auto_rescan_due(later, Some(last), true, false, false));
         assert!(!is_auto_rescan_due(later, Some(last), false, true, false));
         assert!(!is_auto_rescan_due(later, Some(last), false, false, true));
@@ -4075,11 +4135,7 @@ mod tests {
         let file = dir.path().join("note.txt");
         std::fs::write(&file, "hello").unwrap();
         let missing = dir.path().join("missing");
-        let paths = vec![
-            dir.path().to_path_buf(),
-            file.clone(),
-            missing.clone(),
-        ];
+        let paths = vec![dir.path().to_path_buf(), file.clone(), missing.clone()];
         let actions = drop_paths_to_actions(&paths);
         assert_eq!(actions.len(), 3);
         assert_eq!(actions[0], DropAction::Open(dir.path().to_path_buf()));
@@ -4106,7 +4162,10 @@ mod tests {
         app.open_repo(dir.path()).unwrap();
         let canonical = dir.path().canonicalize().unwrap();
         assert_eq!(app.recent, vec![canonical.clone()]);
-        assert_eq!(crate::recent::load_recent(&recent_file), vec![canonical.clone()]);
+        assert_eq!(
+            crate::recent::load_recent(&recent_file),
+            vec![canonical.clone()]
+        );
 
         let not_repo = tempfile::tempdir().unwrap();
         assert!(app.open_repo(not_repo.path()).is_err());
@@ -4432,8 +4491,7 @@ mod tests {
         let path = PathBuf::from("tracked.txt");
         {
             let session = app.current_mut().unwrap();
-            session.drawer_diff_key =
-                Some(diff_key_for_change(ListSection::Unstaged, &path));
+            session.drawer_diff_key = Some(diff_key_for_change(ListSection::Unstaged, &path));
             session.drawer_diff = Some(diff);
             session.drawer_file = Some(path.clone());
         }
@@ -4449,9 +4507,10 @@ mod tests {
         ctx.frame(&mut target, &mut app);
         app.view.diff_mode = DiffMode::Split;
         ctx.frame(&mut target, &mut app);
-        assert!(app
-            .current()
-            .is_some_and(|session| session.drawer_diff.is_some()));
+        assert!(
+            app.current()
+                .is_some_and(|session| session.drawer_diff.is_some())
+        );
         for session in &app.repos {
             session.handle.shutdown();
         }

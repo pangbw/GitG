@@ -3,9 +3,8 @@ use std::path::Path;
 use cpui::{Color, IconName, Rect, Style, Theme, Ui};
 
 use crate::app::{
-    commit_button_state, commit_status_text, flatten_rows, section_bulk_action,
-    select_change_object, try_submit_commit, BulkAction, GitGApp, ListSection, Row, RowKey,
-    RowKind, Toast, ViewState,
+    BulkAction, GitGApp, ListSection, Row, RowKey, RowKind, Toast, ViewState, commit_button_state,
+    commit_status_text, flatten_rows, section_bulk_action, select_change_object, try_submit_commit,
 };
 use crate::git::types::{DiffArea, EntryKind, FileStat, Snapshot};
 use crate::git::worker::RepoHandle;
@@ -19,7 +18,12 @@ enum RowAction {
 /// 左侧变更侧边栏：冲突、已暂存和未暂存分区。
 pub fn render(ui: &mut Ui<'_>, app: &mut GitGApp) {
     let theme = ui.theme();
-    let GitGApp { repos, active, view, .. } = app;
+    let GitGApp {
+        repos,
+        active,
+        view,
+        ..
+    } = app;
     let Some(session) = repos.get(*active) else {
         view.commit_input_focused = false;
         ui.column()
@@ -43,10 +47,7 @@ pub fn render(ui: &mut Ui<'_>, app: &mut GitGApp) {
 
     let snapshot = session.snapshot.clone();
     let file_stats = session.file_stats.clone();
-    let rows = snapshot
-        .as_ref()
-        .map(flatten_rows)
-        .unwrap_or_default();
+    let rows = snapshot.as_ref().map(flatten_rows).unwrap_or_default();
     let snapshot_loaded = snapshot.is_some();
     let worker_dead = session.worker_dead;
     let handle = session.handle.clone();
@@ -59,9 +60,14 @@ pub fn render(ui: &mut Ui<'_>, app: &mut GitGApp) {
         .h_fill()
         .bg(theme.surface)
         .children(|ui| {
-            ui.row().w_fill().px(12).py(8).items_center().children(|ui| {
-                ui.text("改动").text_sm().font_semibold().muted();
-            });
+            ui.row()
+                .w_fill()
+                .px(12)
+                .py(8)
+                .items_center()
+                .children(|ui| {
+                    ui.text("改动").text_sm().font_semibold().muted();
+                });
 
             ui.scroll().fill().children(|ui| {
                 if worker_dead {
@@ -100,10 +106,8 @@ pub fn render(ui: &mut Ui<'_>, app: &mut GitGApp) {
                     ListSection::Staged,
                     ListSection::Unstaged,
                 ] {
-                    let section_rows: Vec<&Row> = rows
-                        .iter()
-                        .filter(|row| row.section == section)
-                        .collect();
+                    let section_rows: Vec<&Row> =
+                        rows.iter().filter(|row| row.section == section).collect();
                     if section_rows.is_empty() {
                         continue;
                     }
@@ -123,16 +127,17 @@ pub fn render(ui: &mut Ui<'_>, app: &mut GitGApp) {
                                 .font_semibold()
                                 .muted();
                             if let Some(action) = bulk
-                                && ui.button(action.label()).small().ghost().clicked() {
-                                    match action {
-                                        BulkAction::StageAll => {
-                                            handle.stage_all();
-                                        }
-                                        BulkAction::UnstageAll => {
-                                            handle.unstage_all();
-                                        }
+                                && ui.button(action.label()).small().ghost().clicked()
+                            {
+                                match action {
+                                    BulkAction::StageAll => {
+                                        handle.stage_all();
+                                    }
+                                    BulkAction::UnstageAll => {
+                                        handle.unstage_all();
                                     }
                                 }
+                            }
                         });
                     for row in section_rows {
                         render_row(
@@ -198,10 +203,12 @@ fn render_commit_area(
                 .w_fill()
                 .disabled(!enabled)
                 .clicked();
-            if clicked && enabled
-                && let Some(snapshot) = snapshot {
-                    let _ = try_submit_commit(view, snapshot, handle);
-                }
+            if clicked
+                && enabled
+                && let Some(snapshot) = snapshot
+            {
+                let _ = try_submit_commit(view, snapshot, handle);
+            }
         });
 }
 
@@ -307,7 +314,11 @@ fn render_row(
                         .unwrap_or_default();
                     ui.text(name).font_medium().truncate().w_fill();
                     if !old.is_empty() {
-                        ui.text(format!("← {old}")).text_sm().muted().truncate().w(72.0);
+                        ui.text(format!("← {old}"))
+                            .text_sm()
+                            .muted()
+                            .truncate()
+                            .w(72.0);
                     }
                 } else {
                     let name = row
@@ -326,46 +337,51 @@ fn render_row(
                     }
                 }
 
-                ui.row().w(84).gap(6).justify_end().items_center().children(|ui| {
-                    if is_hovered {
-                        let label = match row.section {
-                            ListSection::Conflict => "打开",
-                            ListSection::Staged => "取消暂存",
-                            ListSection::Unstaged => "暂存",
-                        };
-                        if ui.button(label).small().ghost().clicked() {
-                            action = Some(match row.section {
-                                ListSection::Conflict => RowAction::Open(row.path.clone()),
-                                ListSection::Staged => RowAction::Unstage(row.path.clone()),
-                                ListSection::Unstaged => RowAction::Stage(row.path.clone()),
-                            });
-                        }
-                    } else {
-                        if let Some(stat) = stat_for_row(file_stats, row) {
-                            // 为 0 的一项也显示，但用弱化色，避免误以为没有统计。
-                            let add_color = if stat.additions > 0 {
-                                theme.success
-                            } else {
-                                theme.muted_foreground
+                ui.row()
+                    .w(84)
+                    .gap(6)
+                    .justify_end()
+                    .items_center()
+                    .children(|ui| {
+                        if is_hovered {
+                            let label = match row.section {
+                                ListSection::Conflict => "打开",
+                                ListSection::Staged => "取消暂存",
+                                ListSection::Unstaged => "暂存",
                             };
-                            let del_color = if stat.deletions > 0 {
-                                theme.danger
-                            } else {
-                                theme.muted_foreground
-                            };
-                            ui.text(format!("+{}", stat.additions))
+                            if ui.button(label).small().ghost().clicked() {
+                                action = Some(match row.section {
+                                    ListSection::Conflict => RowAction::Open(row.path.clone()),
+                                    ListSection::Staged => RowAction::Unstage(row.path.clone()),
+                                    ListSection::Unstaged => RowAction::Stage(row.path.clone()),
+                                });
+                            }
+                        } else {
+                            if let Some(stat) = stat_for_row(file_stats, row) {
+                                // 为 0 的一项也显示，但用弱化色，避免误以为没有统计。
+                                let add_color = if stat.additions > 0 {
+                                    theme.success
+                                } else {
+                                    theme.muted_foreground
+                                };
+                                let del_color = if stat.deletions > 0 {
+                                    theme.danger
+                                } else {
+                                    theme.muted_foreground
+                                };
+                                ui.text(format!("+{}", stat.additions))
+                                    .text_sm()
+                                    .text_color(add_color);
+                                ui.text(format!("−{}", stat.deletions))
+                                    .text_sm()
+                                    .text_color(del_color);
+                            }
+                            ui.text(row.letter())
                                 .text_sm()
-                                .text_color(add_color);
-                            ui.text(format!("−{}", stat.deletions))
-                                .text_sm()
-                                .text_color(del_color);
+                                .font_bold()
+                                .text_color(status_color(row, &theme));
                         }
-                        ui.text(row.letter())
-                            .text_sm()
-                            .font_bold()
-                            .text_color(status_color(row, &theme));
-                    }
-                });
+                    });
             });
     });
 

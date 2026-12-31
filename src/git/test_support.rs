@@ -33,9 +33,7 @@ pub fn repo_with_changes() -> TempDir {
         index
             .remove_path(Path::new("old.txt"))
             .expect("remove old path");
-        index
-            .add_path(Path::new("new.txt"))
-            .expect("add new path");
+        index.add_path(Path::new("new.txt")).expect("add new path");
         index.write().expect("write index");
     }
 

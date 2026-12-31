@@ -5,8 +5,8 @@ use cpui::{Align, Color, CursorIcon, Style, Theme, Ui};
 
 use super::diff_view;
 use crate::app::{
-    diff_area_for_section, diff_key_for_change, diff_key_for_commit, relative_time, CurrentObject,
-    ListSection, RepoSession, ViewState,
+    CurrentObject, ListSection, RepoSession, ViewState, diff_area_for_section, diff_key_for_change,
+    diff_key_for_commit, relative_time,
 };
 use crate::git::types::{CommitFile, EntryKind, HeadState, Snapshot};
 
@@ -54,7 +54,14 @@ fn change_info(
     }
 }
 
-fn render_pill(ui: &mut Ui<'_>, text: &str, foreground: Color, background: Color, border: Color, theme: &Theme) {
+fn render_pill(
+    ui: &mut Ui<'_>,
+    text: &str,
+    foreground: Color,
+    background: Color,
+    border: Color,
+    theme: &Theme,
+) {
     ui.container(
         Style::row()
             .items_center()
@@ -65,7 +72,10 @@ fn render_pill(ui: &mut Ui<'_>, text: &str, foreground: Color, background: Color
             .bg(background),
     )
     .children(|ui| {
-        ui.text(text).text_sm().font_semibold().text_color(foreground);
+        ui.text(text)
+            .text_sm()
+            .font_semibold()
+            .text_color(foreground);
     });
 }
 
@@ -74,9 +84,7 @@ pub fn render(ui: &mut Ui<'_>, session: &RepoSession, view: &mut ViewState) {
     let (_, window_height) = ui.window_size();
     let main_height = (window_height - super::bar_b::BAR_B_TOTAL_HEIGHT).max(0.0);
     let max_height = (main_height - DRAWER_BOTTOM_RESERVE).max(DRAWER_MIN_HEIGHT);
-    let clamped_height = view
-        .drawer_height
-        .clamp(DRAWER_MIN_HEIGHT, max_height);
+    let clamped_height = view.drawer_height.clamp(DRAWER_MIN_HEIGHT, max_height);
     view.drawer_height = clamped_height;
     let height = if view.drawer_collapsed {
         DRAWER_COLLAPSED_HEIGHT
@@ -113,11 +121,13 @@ pub fn render(ui: &mut Ui<'_>, session: &RepoSession, view: &mut ViewState) {
             }
             if grip.double_clicked() {
                 view.drawer_collapsed = !view.drawer_collapsed;
-            } else if grip.pressed() && !view.drawer_collapsed
-                && let Some((_, pointer_y)) = ui.pointer() {
-                    view.drawer_height =
-                        (window_height - pointer_y).clamp(DRAWER_MIN_HEIGHT, max_height);
-                }
+            } else if grip.pressed()
+                && !view.drawer_collapsed
+                && let Some((_, pointer_y)) = ui.pointer()
+            {
+                view.drawer_height =
+                    (window_height - pointer_y).clamp(DRAWER_MIN_HEIGHT, max_height);
+            }
 
             let now_secs = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -135,12 +145,7 @@ pub fn render(ui: &mut Ui<'_>, session: &RepoSession, view: &mut ViewState) {
         });
 }
 
-fn render_detail_bar(
-    ui: &mut Ui<'_>,
-    session: &RepoSession,
-    view: &mut ViewState,
-    now_secs: i64,
-) {
+fn render_detail_bar(ui: &mut Ui<'_>, session: &RepoSession, view: &mut ViewState, now_secs: i64) {
     let theme = ui.theme();
     ui.row()
         .w_fill()
@@ -171,10 +176,7 @@ fn render_detail_bar(
                         .as_ref()
                         .filter(|_| session.detail_oid.as_deref() == Some(oid.as_str()));
                     if let Some(detail) = detail {
-                        ui.text(&detail.subject)
-                            .font_medium()
-                            .truncate()
-                            .w_fill();
+                        ui.text(&detail.subject).font_medium().truncate().w_fill();
                         ui.text(&detail.author)
                             .text_sm()
                             .muted()
@@ -301,64 +303,57 @@ fn render_body(ui: &mut Ui<'_>, session: &RepoSession, view: &mut ViewState, hei
                         .children(|ui| {
                             if let Some(detail) = detail {
                                 for file in &detail.files {
-                                    let is_selected =
-                                        selected_path.as_ref() == Some(&file.path);
+                                    let is_selected = selected_path.as_ref() == Some(&file.path);
                                     if render_commit_file_row(ui, file, is_selected, &theme) {
                                         view.commit_file = Some(file.path.clone());
                                     }
                                 }
                             } else {
-                                ui.column()
-                                    .w_fill()
-                                    .p(10.0)
-                                    .children(|ui| {
-                                        ui.text("加载中…").text_sm().muted();
-                                    });
+                                ui.column().w_fill().p(10.0).children(|ui| {
+                                    ui.text("加载中…").text_sm().muted();
+                                });
                             }
                         });
                     ui.vertical_separator();
-                    ui.column()
-                        .w_fill()
-                        .h_fill()
-                        .children(|ui| {
-                            let Some(detail) = detail else {
-                                ui.column()
-                                    .fill()
-                                    .items_center()
-                                    .justify_center()
-                                    .children(|ui| {
-                                        ui.text("加载中…").text_sm().muted();
-                                    });
-                                return;
-                            };
-                            let Some(path) = selected_path.as_ref() else {
-                                ui.column()
-                                    .fill()
-                                    .items_center()
-                                    .justify_center()
-                                    .children(|ui| {
-                                        ui.text("该提交没有文件改动").text_sm().muted();
-                                    });
-                                return;
-                            };
-                            let file = detail.files.iter().find(|file| file.path == *path);
-                            let key = diff_key_for_commit(&oid, path);
-                            let diff = if session.drawer_diff_key.as_ref() == Some(&key) {
-                                session.drawer_diff.as_ref()
-                            } else {
-                                None
-                            };
-                            diff_view::render(
-                                ui,
-                                path,
-                                file.and_then(|file| file.old_path.as_deref()),
-                                file.map(|file| &file.kind),
-                                false,
-                                None,
-                                diff,
-                                &mut view.diff_mode,
-                            );
-                        });
+                    ui.column().w_fill().h_fill().children(|ui| {
+                        let Some(detail) = detail else {
+                            ui.column()
+                                .fill()
+                                .items_center()
+                                .justify_center()
+                                .children(|ui| {
+                                    ui.text("加载中…").text_sm().muted();
+                                });
+                            return;
+                        };
+                        let Some(path) = selected_path.as_ref() else {
+                            ui.column()
+                                .fill()
+                                .items_center()
+                                .justify_center()
+                                .children(|ui| {
+                                    ui.text("该提交没有文件改动").text_sm().muted();
+                                });
+                            return;
+                        };
+                        let file = detail.files.iter().find(|file| file.path == *path);
+                        let key = diff_key_for_commit(&oid, path);
+                        let diff = if session.drawer_diff_key.as_ref() == Some(&key) {
+                            session.drawer_diff.as_ref()
+                        } else {
+                            None
+                        };
+                        diff_view::render(
+                            ui,
+                            path,
+                            file.and_then(|file| file.old_path.as_deref()),
+                            file.map(|file| &file.kind),
+                            false,
+                            None,
+                            diff,
+                            &mut view.diff_mode,
+                        );
+                    });
                 });
         }
         Some(CurrentObject::Change { section, path }) => {
@@ -452,17 +447,14 @@ fn render_commit_file_row(
                         .unwrap_or_else(|| file.path.to_string_lossy().into_owned());
                     ui.text(name).text_sm().truncate();
                 });
-            ui.row()
-                .gap(4.0)
-                .items_center()
-                .children(|ui| {
-                    ui.text(format!("+{}", file.additions))
-                        .text_sm()
-                        .text_color(theme.success);
-                    ui.text(format!("−{}", file.deletions))
-                        .text_sm()
-                        .text_color(theme.danger);
-                });
+            ui.row().gap(4.0).items_center().children(|ui| {
+                ui.text(format!("+{}", file.additions))
+                    .text_sm()
+                    .text_color(theme.success);
+                ui.text(format!("−{}", file.deletions))
+                    .text_sm()
+                    .text_color(theme.danger);
+            });
         });
     response.clicked()
 }

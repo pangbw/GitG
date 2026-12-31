@@ -266,10 +266,24 @@ pub enum PushOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RepoOpState {
     None,
-    Merging { source: String, target: String },
-    Rebasing { source: String, target: String, step: u32, total: Option<u32> },
-    CherryPick { source: String, target: String },
-    Revert { source: String, target: String },
+    Merging {
+        source: String,
+        target: String,
+    },
+    Rebasing {
+        source: String,
+        target: String,
+        step: u32,
+        total: Option<u32>,
+    },
+    CherryPick {
+        source: String,
+        target: String,
+    },
+    Revert {
+        source: String,
+        target: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -374,9 +388,12 @@ mod tests {
 
         assert_eq!(snapshot.entries.len(), 2);
         assert_eq!(snapshot.entries[0].path, PathBuf::from("src/main.rs"));
-        assert_eq!(snapshot.conflicts, vec![ConflictEntry {
-            path: PathBuf::from("conflict.txt"),
-        }]);
+        assert_eq!(
+            snapshot.conflicts,
+            vec![ConflictEntry {
+                path: PathBuf::from("conflict.txt"),
+            }]
+        );
         assert_eq!(snapshot.op_state, RepoOpState::None);
         let status = snapshot.status();
         assert_eq!(status.head, snapshot.head);

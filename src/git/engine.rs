@@ -20,6 +20,7 @@ pub enum GitErrorKind {
     Network,
     Conflict,
     NonFastForward,
+    Locked,
     NothingToCommit,
     InvalidMessage,
     Unsupported,
@@ -29,7 +30,27 @@ pub enum GitErrorKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitError {
     pub kind: GitErrorKind,
+    /// 面向用户的中文提示；界面 toast 只展示这一段。
     pub user_message: String,
+    /// 底层原始错误（`code: message`），用于悬停提示或复制排查，不直接进 toast 主文案。
+    pub detail: String,
+}
+
+impl GitError {
+    /// 构造只有用户文案的错误；`detail` 留空。
+    pub fn new(kind: GitErrorKind, user_message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            user_message: user_message.into(),
+            detail: String::new(),
+        }
+    }
+
+    /// 在已有错误上补记底层原始信息。
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = detail.into();
+        self
+    }
 }
 
 impl fmt::Display for GitError {

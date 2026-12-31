@@ -21,9 +21,7 @@ pub use git2_engine::Git2Engine;
 #[allow(unused_imports)]
 pub use types::*;
 #[allow(unused_imports)]
-pub use worker::{
-    spawn_repo_worker, EventRx, OpKind, OpOutcome, RepoEvent, RepoHandle,
-};
+pub use worker::{EventRx, OpKind, OpOutcome, RepoEvent, RepoHandle, spawn_repo_worker};
 
 /// 使用 git2 引擎打开 `path` 并启动其 worker 线程。
 pub fn open_repo_worker(path: &Path) -> Result<(RepoHandle, EventRx), GitError> {

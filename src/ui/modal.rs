@@ -1,6 +1,6 @@
 use cpui::Ui;
 
-use crate::app::{GitGApp, Modal, MODAL_DIALOG_KEY};
+use crate::app::{GitGApp, MODAL_DIALOG_KEY, Modal};
 
 enum ModalAction {
     Cancel,
@@ -50,11 +50,18 @@ fn modal_content(modal: &Modal) -> ModalContent {
             danger: true,
             show_cancel: true,
         },
-        Modal::ContinueBlocked { conflicts, rebasing } => ModalContent {
+        Modal::ContinueBlocked {
+            conflicts,
+            rebasing,
+        } => ModalContent {
             title: format!("还有 {conflicts} 个冲突未解决"),
             lines: vec![format!(
                 "请先在外部编辑器解决冲突并标记已解决（暂存该文件），然后再点『{}』。",
-                if *rebasing { "继续变基" } else { "继续合并" }
+                if *rebasing {
+                    "继续变基"
+                } else {
+                    "继续合并"
+                }
             )],
             confirm: "知道了",
             danger: false,

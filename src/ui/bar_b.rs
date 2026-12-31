@@ -4,12 +4,10 @@ use std::time::Instant;
 use cpui::{FileDialog, IconName, Rect, Response, Style, Ui};
 
 use crate::app::{
-    choose_pull_strategy, index_indicator_state, push_entry, GitGApp, IndexIndicatorState, Modal,
-    PushEntry, RepoSession, ViewState, INDEX_DONE_WINDOW,
+    GitGApp, INDEX_DONE_WINDOW, IndexIndicatorState, Modal, PushEntry, RepoSession, ViewState,
+    choose_pull_strategy, index_indicator_state, push_entry,
 };
-use crate::git::types::{
-    HeadState, PullStrategy, RepoOpState, Snapshot, SyncOp, WorktreeInfo,
-};
+use crate::git::types::{HeadState, PullStrategy, RepoOpState, Snapshot, SyncOp, WorktreeInfo};
 
 pub const REPO_ROW_HEIGHT: f32 = 34.0;
 pub const WORKTREE_ROW_HEIGHT: f32 = 30.0;
@@ -103,9 +101,7 @@ pub fn format_worktree_tab(info: &WorktreeInfo, dirty: usize) -> WorktreeTabText
 pub fn op_state_label(state: &RepoOpState) -> Option<String> {
     match state {
         RepoOpState::None => None,
-        RepoOpState::Merging { source, target } => {
-            Some(format!("合并中 · {source} → {target}"))
-        }
+        RepoOpState::Merging { source, target } => Some(format!("合并中 · {source} → {target}")),
         RepoOpState::Rebasing {
             source,
             target,
@@ -138,7 +134,10 @@ pub fn render(ui: &mut Ui<'_>, app: &mut GitGApp) {
     let mut actions = Vec::new();
     {
         let GitGApp {
-            repos, active, view, ..
+            repos,
+            active,
+            view,
+            ..
         } = app;
         render_repo_row(ui, repos, *active, view, &mut actions);
         if let Some(session) = repos.get(*active) {
@@ -214,9 +213,7 @@ fn render_repo_row(
         .items_center()
         .bg(theme.surface)
         .children(|ui| {
-            ui.text("GitG")
-                .font_bold()
-                .text_color(theme.foreground);
+            ui.text("GitG").font_bold().text_color(theme.foreground);
 
             for (index, session) in repos.iter().enumerate() {
                 let is_active = index == active;
@@ -253,22 +250,17 @@ fn render_repo_row(
                                         theme.muted_foreground
                                     });
                                 if show_close {
-                                    let close = ui
-                                        .button("×")
-                                        .small()
-                                        .ghost()
-                                        .tooltip("关闭仓库");
+                                    let close = ui.button("×").small().ghost().tooltip("关闭仓库");
                                     if close.clicked() {
                                         close_clicked = true;
                                     }
                                 }
                             });
-                        ui.container(
-                            Style::default()
-                                .w_fill()
-                                .h(2.0)
-                                .bg(if is_active { theme.accent } else { tab_bg }),
-                        )
+                        ui.container(Style::default().w_fill().h(2.0).bg(if is_active {
+                            theme.accent
+                        } else {
+                            tab_bg
+                        }))
                         .children(|_| {});
                     });
                 ui.tooltip(&response, session.path.display());
@@ -282,11 +274,7 @@ fn render_repo_row(
                 }
             }
 
-            let open_button = ui
-                .button("打开仓库")
-                .small()
-                .ghost()
-                .icon(IconName::Plus);
+            let open_button = ui.button("打开仓库").small().ghost().icon(IconName::Plus);
             if open_button.clicked() {
                 ui.show_file_dialog(
                     OPEN_REPO_DIALOG,
@@ -414,10 +402,7 @@ fn render_worktree_row(
                     )
                     .children_with_response(|ui| {
                         if info.is_current {
-                            ui.text("▷")
-                                .text_sm()
-                                .font_bold()
-                                .text_color(theme.accent);
+                            ui.text("▷").text_sm().font_bold().text_color(theme.accent);
                         }
                         ui.text(&label.branch)
                             .text_sm()
@@ -430,9 +415,7 @@ fn render_worktree_row(
                                 theme.muted_foreground
                             });
                         if let Some(dirty) = &label.dirty {
-                            ui.text(dirty)
-                                .text_sm()
-                                .text_color(theme.warning);
+                            ui.text(dirty).text_sm().text_color(theme.warning);
                         }
                         if let Some(upstream) = &label.upstream {
                             ui.text(upstream).text_sm().muted();
@@ -444,11 +427,7 @@ fn render_worktree_row(
                 }
             }
 
-            let add_button = ui
-                .button("＋")
-                .small()
-                .ghost()
-                .tooltip("添加工作树");
+            let add_button = ui.button("＋").small().ghost().tooltip("添加工作树");
             if add_button.clicked() {
                 actions.push(BarAction::Toast("添加工作树：后续版本".to_string()));
             }
@@ -475,11 +454,9 @@ fn render_op_state_label(ui: &mut Ui<'_>, state: &RepoOpState) {
         return;
     };
     let (foreground, background, prominent) = match state {
-        RepoOpState::Merging { .. } | RepoOpState::Rebasing { .. } => (
-            theme.warning,
-            theme.warning.alpha(0.16),
-            true,
-        ),
+        RepoOpState::Merging { .. } | RepoOpState::Rebasing { .. } => {
+            (theme.warning, theme.warning.alpha(0.16), true)
+        }
         _ => (theme.muted_foreground, theme.muted, false),
     };
     ui.container(
@@ -528,9 +505,7 @@ fn toolbar_button(
                     ui.text(label).text_sm();
                 }
             } else {
-                ui.icon(icon)
-                    .size(12.0)
-                    .text_color(theme.muted_foreground);
+                ui.icon(icon).size(12.0).text_color(theme.muted_foreground);
                 ui.text(label).text_sm();
             }
         });
@@ -641,11 +616,7 @@ fn render_index_indicator(ui: &mut Ui<'_>, session: &RepoSession) {
                 let accent = theme.accent;
                 let track = theme.border;
                 ui.canvas(SYNC_PROGRESS_WIDTH, 3.0).paint(move |p| {
-                    p.rounded(
-                        Rect::new(0.0, 0.0, SYNC_PROGRESS_WIDTH, 3.0),
-                        1.5,
-                        track,
-                    );
+                    p.rounded(Rect::new(0.0, 0.0, SYNC_PROGRESS_WIDTH, 3.0), 1.5, track);
                     if fill > 0.0 {
                         p.rounded(Rect::new(0.0, 0.0, fill, 3.0), 1.5, accent);
                     }
@@ -653,15 +624,14 @@ fn render_index_indicator(ui: &mut Ui<'_>, session: &RepoSession) {
             }
         }
         IndexIndicatorState::Done => {
-            ui.text("✓ 索引完成")
-                .text_sm()
-                .text_color(theme.success);
+            ui.text("✓ 索引完成").text_sm().text_color(theme.success);
             if let Some(done_at) = indicator.last_done_at {
                 let elapsed = now.saturating_duration_since(done_at);
                 if let Some(remaining) = INDEX_DONE_WINDOW.checked_sub(elapsed)
-                    && !remaining.is_zero() {
-                        ui.request_repaint_after(remaining);
-                    }
+                    && !remaining.is_zero()
+                {
+                    ui.request_repaint_after(remaining);
+                }
             }
         }
         IndexIndicatorState::Idle => {

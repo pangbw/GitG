@@ -1,8 +1,8 @@
 use cpui::{Rect, Ui};
 
 use crate::app::{
-    merge_sync_text, pick_sync_bar, rebase_sync_text, rejected_sync_text, sync_target,
-    Modal, RepoSession, SyncBarProgress, SyncBarState, ViewState,
+    Modal, RepoSession, SyncBarProgress, SyncBarState, ViewState, merge_sync_text, pick_sync_bar,
+    rebase_sync_text, rejected_sync_text, sync_target,
 };
 use crate::git::types::SyncOp;
 
@@ -181,15 +181,7 @@ pub fn render(
             conflicts,
         } => {
             let text = merge_sync_text(&source, &target, conflicts);
-            render_op_bar(
-                ui,
-                &text,
-                conflicts,
-                false,
-                "继续合并",
-                view,
-                &mut action,
-            );
+            render_op_bar(ui, &text, conflicts, false, "继续合并", view, &mut action);
         }
         SyncBarState::Rebase {
             source,
@@ -199,15 +191,7 @@ pub fn render(
             conflicts,
         } => {
             let text = rebase_sync_text(&source, &target, step, total, conflicts);
-            render_op_bar(
-                ui,
-                &text,
-                conflicts,
-                true,
-                "继续变基",
-                view,
-                &mut action,
-            );
+            render_op_bar(ui, &text, conflicts, true, "继续变基", view, &mut action);
         }
         SyncBarState::OtherOp {
             label,

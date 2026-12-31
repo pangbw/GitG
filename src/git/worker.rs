@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use super::engine::{GitEngine, GitError, GitErrorKind};
 use super::types::{
-    CommitDetail, DiffArea, FileDiff, FileStat, GraphPage, Job, JobState, PullStrategy, PushOptions,
-    PushOutcome, RepoMeta, Snapshot, SyncProgress,
+    CommitDetail, DiffArea, FileDiff, FileStat, GraphPage, Job, JobState, PullStrategy,
+    PushOptions, PushOutcome, RepoMeta, Snapshot, SyncProgress,
 };
 
 /// 写操作只有在此延迟之后才会以 `Job` 形式通知。
@@ -262,7 +262,11 @@ impl RepoHandle {
 
     pub fn diff(&self, path: PathBuf, area: DiffArea) -> u64 {
         let generation = GenCounters::next(&self.gens.diff);
-        self.send(Cmd::Diff { generation, path, area });
+        self.send(Cmd::Diff {
+            generation,
+            path,
+            area,
+        });
         generation
     }
 
@@ -290,7 +294,11 @@ impl RepoHandle {
 
     pub fn commit_diff(&self, oid: String, path: PathBuf) -> u64 {
         let generation = GenCounters::next(&self.gens.commit_diff);
-        self.send(Cmd::CommitDiff { generation, oid, path });
+        self.send(Cmd::CommitDiff {
+            generation,
+            oid,
+            path,
+        });
         generation
     }
 
@@ -446,27 +454,27 @@ impl EventRx {
 
     fn is_stale(&self, event: &RepoEvent) -> bool {
         match event {
-            RepoEvent::Snapshot { r#gen: event_gen, .. } => {
-                *event_gen != GenCounters::latest(&self.gens.snapshot)
-            }
-            RepoEvent::Diff { r#gen: event_gen, .. } => {
-                *event_gen != GenCounters::latest(&self.gens.diff)
-            }
-            RepoEvent::Stats { r#gen: event_gen, .. } => {
-                *event_gen != GenCounters::latest(&self.gens.stats)
-            }
-            RepoEvent::Graph { r#gen: event_gen, .. } => {
-                *event_gen != GenCounters::latest(&self.gens.graph)
-            }
-            RepoEvent::CommitDetail { r#gen: event_gen, .. } => {
-                *event_gen != GenCounters::latest(&self.gens.commit_detail)
-            }
-            RepoEvent::CommitDiff { r#gen: event_gen, .. } => {
-                *event_gen != GenCounters::latest(&self.gens.commit_diff)
-            }
-            RepoEvent::Meta { r#gen: event_gen, .. } => {
-                *event_gen != GenCounters::latest(&self.gens.meta)
-            }
+            RepoEvent::Snapshot {
+                r#gen: event_gen, ..
+            } => *event_gen != GenCounters::latest(&self.gens.snapshot),
+            RepoEvent::Diff {
+                r#gen: event_gen, ..
+            } => *event_gen != GenCounters::latest(&self.gens.diff),
+            RepoEvent::Stats {
+                r#gen: event_gen, ..
+            } => *event_gen != GenCounters::latest(&self.gens.stats),
+            RepoEvent::Graph {
+                r#gen: event_gen, ..
+            } => *event_gen != GenCounters::latest(&self.gens.graph),
+            RepoEvent::CommitDetail {
+                r#gen: event_gen, ..
+            } => *event_gen != GenCounters::latest(&self.gens.commit_detail),
+            RepoEvent::CommitDiff {
+                r#gen: event_gen, ..
+            } => *event_gen != GenCounters::latest(&self.gens.commit_diff),
+            RepoEvent::Meta {
+                r#gen: event_gen, ..
+            } => *event_gen != GenCounters::latest(&self.gens.meta),
             RepoEvent::OpFinished { .. }
             | RepoEvent::Job(_)
             | RepoEvent::SyncProgress(_)
@@ -495,7 +503,6 @@ struct JobShared {
     finished_sent: bool,
     pending_progress: Option<SyncProgress>,
 }
-
 
 struct JobHandle {
     tx: Sender<RepoEvent>,
@@ -530,6 +537,12 @@ impl JobHandle {
                 thread::sleep(JOB_DELAY);
                 let mut guard = lock_shared(&shared_for_thread);
                 if guard.finished || guard.started_sent {
+                    if guard.finished && crate::git::git2_engine::trace_progress_enabled() {
+                        eprintln!(
+                            "[gitg] job suppressed (<{:?}) label={}",
+                            JOB_DELAY, label_for_thread
+                        );
+                    }
                     return;
                 }
                 guard.started_sent = true;
@@ -544,6 +557,16 @@ impl JobHandle {
                     }),
                 );
                 if let Some(sync) = guard.pending_progress.take() {
+                    if crate::git::git2_engine::trace_progress_enabled() {
+                        eprintln!(
+                            "[gitg] job progress publish id={id} stage={} done={} total={}",
+                            sync.stage,
+                            sync.done,
+                            sync.total
+                                .map(|t| t.to_string())
+                                .unwrap_or_else(|| "-".into())
+                        );
+                    }
                     let progress_job = Job {
                         id,
                         label: label_for_thread,
@@ -553,12 +576,7 @@ impl JobHandle {
                         },
                     };
                     send_event(&tx, &event_closed, &notifier, RepoEvent::Job(progress_job));
-                    send_event(
-                        &tx,
-                        &event_closed,
-                        &notifier,
-                        RepoEvent::SyncProgress(sync),
-                    );
+                    send_event(&tx, &event_closed, &notifier, RepoEvent::SyncProgress(sync));
                 }
             });
 
@@ -741,12 +759,7 @@ fn handle_write<E: GitEngine>(
     }
 }
 
-fn process_command<E: GitEngine>(
-    engine: &mut E,
-    cmd: Cmd,
-    ctx: &WorkerCtx,
-    next_job_id: &mut u64,
-) {
+fn process_command<E: GitEngine>(engine: &mut E, cmd: Cmd, ctx: &WorkerCtx, next_job_id: &mut u64) {
     match cmd {
         Cmd::Snapshot { generation } => {
             if stale(generation, GenCounters::latest(&ctx.gens.snapshot)) {
@@ -1108,6 +1121,7 @@ pub fn spawn_repo_worker<E: GitEngine + Send + 'static>(engine: E) -> (RepoHandl
                     ctx.emit(RepoEvent::Error(GitError {
                         kind: GitErrorKind::Other,
                         user_message: format!("仓库操作崩溃：{detail}"),
+                        detail: String::new(),
                     }));
                 }
                 if is_shutdown || ctx.event_closed.load(Ordering::SeqCst) {
@@ -1127,8 +1141,8 @@ pub fn spawn_repo_worker<E: GitEngine + Send + 'static>(engine: E) -> (RepoHandl
 mod tests {
     use super::*;
     use crate::git::types::{
-        BranchInfo, Capabilities, CommitDetail, DiffArea, DiffLine, FileDiff, GraphPage, Hunk,
-        HeadState, RepoMeta, RepoOpState, SyncOp, WorktreeInfo,
+        BranchInfo, Capabilities, CommitDetail, DiffArea, DiffLine, FileDiff, GraphPage, HeadState,
+        Hunk, RepoMeta, RepoOpState, SyncOp, WorktreeInfo,
     };
     use std::path::Path;
     use std::sync::atomic::AtomicUsize;
@@ -1237,9 +1251,10 @@ mod tests {
 
         fn graph(&mut self, limit: usize, skip: usize) -> Result<GraphPage, GitError> {
             if let Some(calls) = &self.graph_calls
-                && let Ok(mut calls) = calls.lock() {
-                    calls.push((limit, skip));
-                }
+                && let Ok(mut calls) = calls.lock()
+            {
+                calls.push((limit, skip));
+            }
             Ok(self.graph_page.clone().unwrap_or(GraphPage {
                 commits: Vec::new(),
                 has_more: false,
@@ -1251,6 +1266,7 @@ mod tests {
             Err(GitError {
                 kind: GitErrorKind::Other,
                 user_message: "not implemented in fake".to_string(),
+                detail: String::new(),
             })
         }
 
@@ -1388,7 +1404,9 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("expected snapshot event");
         match raw {
-            RepoEvent::Snapshot { r#gen: event_gen, .. } => assert_eq!(event_gen, 2),
+            RepoEvent::Snapshot {
+                r#gen: event_gen, ..
+            } => assert_eq!(event_gen, 2),
             other => panic!("unexpected event: {other:?}"),
         }
         assert!(matches!(
@@ -1503,7 +1521,9 @@ mod tests {
 
         let snapshot = recv_event(&rx);
         match snapshot {
-            RepoEvent::Snapshot { r#gen: event_gen, .. } => assert_eq!(event_gen, 1),
+            RepoEvent::Snapshot {
+                r#gen: event_gen, ..
+            } => assert_eq!(event_gen, 1),
             other => panic!("expected Snapshot, got {other:?}"),
         }
         handle.shutdown();
@@ -1515,15 +1535,23 @@ mod tests {
         handle.stage(PathBuf::from("fast.txt"));
         let mut events = vec![recv_event(&rx), recv_event(&rx)];
         events.extend(rx.recv_timeout(Duration::from_millis(200)).ok());
-        assert!(events
-            .iter()
-            .all(|event| !matches!(event, RepoEvent::Job(_))));
-        assert!(events
-            .iter()
-            .any(|event| matches!(event, RepoEvent::OpFinished { op: OpKind::Stage, .. })));
-        assert!(events
-            .iter()
-            .any(|event| matches!(event, RepoEvent::Snapshot { .. })));
+        assert!(
+            events
+                .iter()
+                .all(|event| !matches!(event, RepoEvent::Job(_)))
+        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            RepoEvent::OpFinished {
+                op: OpKind::Stage,
+                ..
+            }
+        )));
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, RepoEvent::Snapshot { .. }))
+        );
         handle.shutdown();
     }
 
@@ -1553,7 +1581,11 @@ mod tests {
         }
         assert!(matches!(
             &events[2],
-            RepoEvent::OpFinished { op: OpKind::Stage, result: Ok(OpOutcome::Unit), .. }
+            RepoEvent::OpFinished {
+                op: OpKind::Stage,
+                result: Ok(OpOutcome::Unit),
+                ..
+            }
         ));
         assert!(matches!(&events[3], RepoEvent::Snapshot { .. }));
 
@@ -1574,11 +1606,27 @@ mod tests {
         let events: Vec<RepoEvent> = (0..6).map(|_| recv_event(&rx)).collect();
         let started_index = events
             .iter()
-            .position(|event| matches!(event, RepoEvent::Job(Job { state: JobState::Started, .. })))
+            .position(|event| {
+                matches!(
+                    event,
+                    RepoEvent::Job(Job {
+                        state: JobState::Started,
+                        ..
+                    })
+                )
+            })
             .expect("expected Job Started");
         let progress_index = events
             .iter()
-            .position(|event| matches!(event, RepoEvent::Job(Job { state: JobState::Progress { .. }, .. })))
+            .position(|event| {
+                matches!(
+                    event,
+                    RepoEvent::Job(Job {
+                        state: JobState::Progress { .. },
+                        ..
+                    })
+                )
+            })
             .expect("expected Job Progress");
         let sync_index = events
             .iter()
@@ -1586,7 +1634,15 @@ mod tests {
             .expect("expected SyncProgress");
         let finished_index = events
             .iter()
-            .position(|event| matches!(event, RepoEvent::Job(Job { state: JobState::Finished, .. })))
+            .position(|event| {
+                matches!(
+                    event,
+                    RepoEvent::Job(Job {
+                        state: JobState::Finished,
+                        ..
+                    })
+                )
+            })
             .expect("expected Job Finished");
 
         assert_eq!(started_index, 0);
@@ -1604,7 +1660,11 @@ mod tests {
         }
         assert!(matches!(
             &events[4],
-            RepoEvent::OpFinished { id: 1, op: OpKind::Fetch, result: Ok(OpOutcome::Unit) }
+            RepoEvent::OpFinished {
+                id: 1,
+                op: OpKind::Fetch,
+                result: Ok(OpOutcome::Unit)
+            }
         ));
         assert!(matches!(&events[5], RepoEvent::Snapshot { .. }));
         handle.shutdown();
@@ -1733,7 +1793,9 @@ mod tests {
         .unwrap();
 
         match rx.try_recv() {
-            Some(RepoEvent::Snapshot { r#gen: event_gen, .. }) => {
+            Some(RepoEvent::Snapshot {
+                r#gen: event_gen, ..
+            }) => {
                 assert_eq!(event_gen, fresh_gen)
             }
             other => panic!("expected fresh snapshot, got {other:?}"),
@@ -1767,7 +1829,9 @@ mod tests {
         })
         .unwrap();
         match rx.try_recv() {
-            Some(RepoEvent::Graph { r#gen: event_gen, .. }) => {
+            Some(RepoEvent::Graph {
+                r#gen: event_gen, ..
+            }) => {
                 assert_eq!(event_gen, graph_fresh)
             }
             other => panic!("expected fresh graph, got {other:?}"),
@@ -1793,7 +1857,9 @@ mod tests {
         })
         .unwrap();
         match rx.try_recv() {
-            Some(RepoEvent::Meta { r#gen: event_gen, .. }) => {
+            Some(RepoEvent::Meta {
+                r#gen: event_gen, ..
+            }) => {
                 assert_eq!(event_gen, meta_fresh)
             }
             other => panic!("expected fresh meta, got {other:?}"),
@@ -1818,7 +1884,10 @@ mod tests {
         let generation = handle.graph(2, 2);
         assert_eq!(generation, 1);
         match recv_event(&rx) {
-            RepoEvent::Graph { r#gen, page: result } => {
+            RepoEvent::Graph {
+                r#gen,
+                page: result,
+            } => {
                 assert_eq!(r#gen, generation);
                 assert_eq!(result, Ok(page));
             }

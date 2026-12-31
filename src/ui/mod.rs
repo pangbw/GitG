@@ -70,9 +70,7 @@ pub fn render(ui: &mut Ui<'_>, app: &mut GitGApp) {
                 .bg(theme.surface)
                 .shadow(8, 2, theme.shadow)
                 .children(|ui| {
-                    ui.text("松开以打开仓库")
-                        .text_sm()
-                        .text_color(theme.accent);
+                    ui.text("松开以打开仓库").text_sm().text_color(theme.accent);
                 });
         }
     });

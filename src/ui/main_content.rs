@@ -7,8 +7,8 @@ use cpui::{
 };
 
 use crate::app::{
-    build_badge_menu, current_branch_name, execute_badge_action, relative_time,
-    select_commit_object, BadgeMenuAction, BadgeMenuState, GitGApp, RepoSession, Toast, ViewState,
+    BadgeMenuAction, BadgeMenuState, GitGApp, RepoSession, Toast, ViewState, build_badge_menu,
+    current_branch_name, execute_badge_action, relative_time, select_commit_object,
 };
 use crate::git::types::{GraphRow, HeadState, RefBadge, RefKind, Snapshot};
 
@@ -79,11 +79,7 @@ fn render_empty_state(ui: &mut Ui<'_>, app: &mut GitGApp) {
     let mut open_dialog = false;
     let mut open_path: Option<PathBuf> = None;
     let mut remove_path: Option<PathBuf> = None;
-    let border_color = if hovering {
-        theme.accent
-    } else {
-        theme.border
-    };
+    let border_color = if hovering { theme.accent } else { theme.border };
     let border_width = if hovering { 2.0 } else { 1.0 };
 
     ui.column()
@@ -111,9 +107,7 @@ fn render_empty_state(ui: &mut Ui<'_>, app: &mut GitGApp) {
                     .text_sm()
                     .text_color(theme.muted_foreground);
                 if hovering {
-                    ui.text("松开以打开仓库")
-                        .text_sm()
-                        .text_color(theme.accent);
+                    ui.text("松开以打开仓库").text_sm().text_color(theme.accent);
                 }
                 let open_button = ui.button("打开仓库").primary();
                 if open_button.clicked() {
@@ -129,56 +123,46 @@ fn render_empty_state(ui: &mut Ui<'_>, app: &mut GitGApp) {
                         let name = recent_display_name(path);
                         let row_bg = theme.background;
                         let hover_bg = theme.surface.mix(theme.accent, 0.12);
-                        ui.row()
-                            .w_fill()
-                            .items_center()
-                            .gap(6.0)
-                            .children(|ui| {
-                                let (_, response) = ui
-                                    .container(
-                                        Style::row()
-                                            .fill()
-                                            .items_center()
-                                            .px(10.0)
-                                            .py(7.0)
-                                            .rounded(theme.radius_sm)
-                                            .bg(row_bg),
-                                    )
-                                    .hover(move |style| style.bg(hover_bg))
-                                    .children_with_response(|ui| {
-                                        ui.column()
-                                            .w_fill()
-                                            .gap(2.0)
-                                            .overflow_hidden()
-                                            .children(|ui| {
-                                                ui.text(&name)
-                                                    .text_sm()
-                                                    .font_medium()
-                                                    .text_color(theme.foreground)
-                                                    .truncate()
-                                                    .w_fill();
-                                                ui.text(path.display())
-                                                    .text_size(11.0)
-                                                    .text_color(theme.muted_foreground)
-                                                    .truncate()
-                                                    .w_fill();
-                                            });
-                                    });
-                                if response.hovered() {
-                                    ui.set_cursor(CursorIcon::Pointer);
-                                }
-                                if response.clicked() {
-                                    open_path = Some(path.clone());
-                                }
-                                let remove = ui
-                                    .button("×")
-                                    .small()
-                                    .ghost()
-                                    .tooltip("从最近列表移除");
-                                if remove.clicked() {
-                                    remove_path = Some(path.clone());
-                                }
-                            });
+                        ui.row().w_fill().items_center().gap(6.0).children(|ui| {
+                            let (_, response) = ui
+                                .container(
+                                    Style::row()
+                                        .fill()
+                                        .items_center()
+                                        .px(10.0)
+                                        .py(7.0)
+                                        .rounded(theme.radius_sm)
+                                        .bg(row_bg),
+                                )
+                                .hover(move |style| style.bg(hover_bg))
+                                .children_with_response(|ui| {
+                                    ui.column().w_fill().gap(2.0).overflow_hidden().children(
+                                        |ui| {
+                                            ui.text(&name)
+                                                .text_sm()
+                                                .font_medium()
+                                                .text_color(theme.foreground)
+                                                .truncate()
+                                                .w_fill();
+                                            ui.text(path.display())
+                                                .text_size(11.0)
+                                                .text_color(theme.muted_foreground)
+                                                .truncate()
+                                                .w_fill();
+                                        },
+                                    );
+                                });
+                            if response.hovered() {
+                                ui.set_cursor(CursorIcon::Pointer);
+                            }
+                            if response.clicked() {
+                                open_path = Some(path.clone());
+                            }
+                            let remove = ui.button("×").small().ghost().tooltip("从最近列表移除");
+                            if remove.clicked() {
+                                remove_path = Some(path.clone());
+                            }
+                        });
                     }
                 }
             });
@@ -194,9 +178,10 @@ fn render_empty_state(ui: &mut Ui<'_>, app: &mut GitGApp) {
         app.remove_recent(&path);
     }
     if let Some(path) = open_path
-        && let Err(err) = app.open_repo(&path) {
-            app.view.toast = Some(Toast::error(err.user_message));
-        }
+        && let Err(err) = app.open_repo(&path)
+    {
+        app.view.toast = Some(Toast::error(err.user_message));
+    }
 }
 
 /// 右侧提交图视图。
@@ -206,7 +191,12 @@ pub fn render(ui: &mut Ui<'_>, app: &mut GitGApp) {
         render_empty_state(ui, app);
         return;
     }
-    let GitGApp { repos, active, view, .. } = app;
+    let GitGApp {
+        repos,
+        active,
+        view,
+        ..
+    } = app;
     let Some(session) = repos.get_mut(*active) else {
         return;
     };
@@ -233,123 +223,109 @@ pub fn render(ui: &mut Ui<'_>, app: &mut GitGApp) {
     let mut filter_clicked = false;
     let mut sync_action = None;
 
-    ui.column()
-        .fill()
-        .bg(theme.background)
-        .children(|ui| {
-            ui.row()
-                .w_fill()
-                .h(GRAPH_HEADER_HEIGHT)
-                .px(12)
-                .items_center()
-                .justify_between()
-                .children(|ui| {
-                    ui.row()
-                        .fill()
-                        .items_center()
-                        .gap(6)
-                        .overflow_hidden()
-                        .children(|ui| {
-                            ui.text("提交图").font_semibold();
-                            ui.text(format_args!(
-                                "· {} · {} · 最近 {} 条",
-                                session.name,
-                                head_text,
-                                rows.len()
-                            ))
-                            .text_sm()
-                            .muted()
-                            .truncate()
-                            .w_fill();
-                        });
-                    if ui.button("筛选").small().ghost().clicked() {
-                        filter_clicked = true;
-                    }
-                });
-            ui.separator();
-            sync_action = super::sync_bar::render(ui, session, view);
-
-            if rows.is_empty() {
-                ui.column()
+    ui.column().fill().bg(theme.background).children(|ui| {
+        ui.row()
+            .w_fill()
+            .h(GRAPH_HEADER_HEIGHT)
+            .px(12)
+            .items_center()
+            .justify_between()
+            .children(|ui| {
+                ui.row()
                     .fill()
                     .items_center()
-                    .justify_center()
+                    .gap(6)
+                    .overflow_hidden()
                     .children(|ui| {
-                        if session.graph_loading {
-                            ui.text("正在加载提交图…").text_sm().muted();
-                        } else {
-                            ui.text("还没有提交 · 做出第一次提交后会显示在这里")
-                                .text_sm()
-                                .muted();
-                        }
+                        ui.text("提交图").font_semibold();
+                        ui.text(format_args!(
+                            "· {} · {} · 最近 {} 条",
+                            session.name,
+                            head_text,
+                            rows.len()
+                        ))
+                        .text_sm()
+                        .muted()
+                        .truncate()
+                        .w_fill();
                     });
-            } else {
-                let mut clicked_commit: Option<String> = None;
-                let mut active_above = [false; MAX_LANES];
-                ui.scroll().fill().children(|ui| {
-                    for row in rows {
-                        let above = active_above;
-                        let is_selected =
-                            selected_commit.as_deref() == Some(row.hash.as_str());
-                        match render_graph_row(
-                            ui,
-                            row,
-                            &above,
-                            graph_width,
-                            is_selected,
-                            now_secs,
-                        ) {
-                            RowClick::Select => clicked_commit = Some(row.hash.clone()),
-                            RowClick::Badge {
-                                ref_name,
-                                kind,
-                                rect,
-                            } => {
-                                view.badge_menu = Some(BadgeMenuState {
-                                    ref_name,
-                                    kind,
-                                    anchor_x: rect.x,
-                                    anchor_y: rect.y,
-                                });
-                            }
-                            RowClick::None => {}
-                        }
-                        let lane = row.lane.min(MAX_LANES - 1);
-                        active_above[lane] = false;
-                        for edge in &row.edges {
-                            let to = edge.to_lane.min(MAX_LANES - 1);
-                            active_above[to] = true;
-                        }
+                if ui.button("筛选").small().ghost().clicked() {
+                    filter_clicked = true;
+                }
+            });
+        ui.separator();
+        sync_action = super::sync_bar::render(ui, session, view);
+
+        if rows.is_empty() {
+            ui.column()
+                .fill()
+                .items_center()
+                .justify_center()
+                .children(|ui| {
+                    if session.graph_loading {
+                        ui.text("正在加载提交图…").text_sm().muted();
+                    } else {
+                        ui.text("还没有提交 · 做出第一次提交后会显示在这里")
+                            .text_sm()
+                            .muted();
                     }
                 });
-                if let Some(hash) = clicked_commit {
-                    view.selected_commit = Some(hash.clone());
-                    view.current_object = Some(select_commit_object(&hash));
+        } else {
+            let mut clicked_commit: Option<String> = None;
+            let mut active_above = [false; MAX_LANES];
+            ui.scroll().fill().children(|ui| {
+                for row in rows {
+                    let above = active_above;
+                    let is_selected = selected_commit.as_deref() == Some(row.hash.as_str());
+                    match render_graph_row(ui, row, &above, graph_width, is_selected, now_secs) {
+                        RowClick::Select => clicked_commit = Some(row.hash.clone()),
+                        RowClick::Badge {
+                            ref_name,
+                            kind,
+                            rect,
+                        } => {
+                            view.badge_menu = Some(BadgeMenuState {
+                                ref_name,
+                                kind,
+                                anchor_x: rect.x,
+                                anchor_y: rect.y,
+                            });
+                        }
+                        RowClick::None => {}
+                    }
+                    let lane = row.lane.min(MAX_LANES - 1);
+                    active_above[lane] = false;
+                    for edge in &row.edges {
+                        let to = edge.to_lane.min(MAX_LANES - 1);
+                        active_above[to] = true;
+                    }
                 }
-                let footer = if session.graph_has_more {
-                    format!("已显示最近 {} 条提交", rows.len())
-                } else {
-                    format!(
-                        "共 {} 条",
-                        session.graph_total.unwrap_or(rows.len() as u32)
-                    )
-                };
-                ui.row()
-                    .w_fill()
-                    .h(24.0)
-                    .px(12.0)
-                    .items_center()
-                    .children(|ui| {
-                        ui.text(footer).text_sm().muted();
-                    });
+            });
+            if let Some(hash) = clicked_commit {
+                view.selected_commit = Some(hash.clone());
+                view.current_object = Some(select_commit_object(&hash));
             }
+            let footer = if session.graph_has_more {
+                format!("已显示最近 {} 条提交", rows.len())
+            } else {
+                format!("共 {} 条", session.graph_total.unwrap_or(rows.len() as u32))
+            };
+            ui.row()
+                .w_fill()
+                .h(24.0)
+                .px(12.0)
+                .items_center()
+                .children(|ui| {
+                    ui.text(footer).text_sm().muted();
+                });
+        }
 
-            if filter_clicked {
-                view.toast = Some(Toast::info("筛选：后续版本"));
-            }
+        if filter_clicked {
+            view.toast = Some(Toast::info("筛选：后续版本"));
+        }
 
-            super::drawer::render(ui, session, view);
-        });
+        super::drawer::render(ui, session, view);
+    });
 
     if let Some(action) = sync_action {
         match action {
@@ -512,12 +488,7 @@ fn render_badge_menu(ui: &mut Ui<'_>, session: &mut RepoSession, view: &mut View
     }
     let (scroll, scroll_x, pointer, pressed) = {
         let input = ui.input();
-        (
-            input.scroll,
-            input.scroll_x,
-            input.pointer,
-            input.pressed,
-        )
+        (input.scroll, input.scroll_x, input.pointer, input.pressed)
     };
     if scroll != 0.0 || scroll_x != 0.0 {
         view.badge_menu = None;
@@ -572,9 +543,7 @@ fn render_badge_menu(ui: &mut Ui<'_>, session: &mut RepoSession, view: &mut View
                             .py(5.0)
                             .rounded(theme.radius_sm),
                     )
-                    .hover(move |style| {
-                        style.bg(theme.surface.mix(theme.foreground, 0.08))
-                    })
+                    .hover(move |style| style.bg(theme.surface.mix(theme.foreground, 0.08)))
                     .children_with_response(|ui| {
                         ui.text(&item.label)
                             .text_sm()
@@ -645,12 +614,7 @@ fn draw_graph_cell(
         }
         let x = lane_x(lane);
         let end_y = if lane == row_lane { mid_y } else { height };
-        p.line(
-            (x, 0.0),
-            (x, end_y),
-            line_width,
-            lane_color(lane, &theme),
-        );
+        p.line((x, 0.0), (x, end_y), line_width, lane_color(lane, &theme));
     }
 
     // 从节点到下方 lane 的出向边。

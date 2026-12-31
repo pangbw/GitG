@@ -71,10 +71,11 @@ fn merge_spans(spans: &[(usize, usize)]) -> Vec<(usize, usize)> {
             continue;
         }
         if let Some(last) = merged.last_mut()
-            && start <= last.1 {
-                last.1 = last.1.max(end);
-                continue;
-            }
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+            continue;
+        }
         merged.push((start, end));
     }
     merged
@@ -269,8 +270,7 @@ fn unified_line_spans(hunk: &Hunk) -> Vec<Option<Vec<(usize, usize)>>> {
                     if let (Some((del_index, del)), Some((add_index, add))) =
                         (deletions.get(pair), additions.get(pair))
                     {
-                        let (old_spans, new_spans) =
-                            word_diff_spans(&del.content, &add.content);
+                        let (old_spans, new_spans) = word_diff_spans(&del.content, &add.content);
                         result[*del_index] = Some(old_spans);
                         result[*add_index] = Some(new_spans);
                     }
@@ -490,7 +490,9 @@ fn render_header(
                             .muted()
                             .truncate();
                     }
-                    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty())
+                    if let Some(parent) = path
+                        .parent()
+                        .filter(|parent| !parent.as_os_str().is_empty())
                     {
                         ui.text(format!("{}/", parent.to_string_lossy()))
                             .text_sm()
@@ -665,9 +667,7 @@ fn render_split(ui: &mut Ui<'_>, diff: &FileDiff) {
             });
 
             for row in split_rows(hunk) {
-                let full_width_marker = row
-                    .left
-                    .is_some_and(is_conflict_marker)
+                let full_width_marker = row.left.is_some_and(is_conflict_marker)
                     && row.right.is_some_and(is_conflict_marker);
                 if full_width_marker {
                     let content = row.left.map(|line| line.content.as_str()).unwrap_or("");
@@ -715,86 +715,90 @@ fn render_split(ui: &mut Ui<'_>, diff: &FileDiff) {
                     _ => theme.background,
                 };
 
-                ui.row().min_w(min_width).min_h(20.0).items_center().children(|ui| {
-                    ui.container(
-                        Style::row()
-                            .w(SPLIT_LINE_NUMBER_WIDTH)
-                            .h(20.0)
-                            .pr(4.0)
-                            .justify_end()
-                            .items_center()
-                            .bg(left_bg),
-                    )
+                ui.row()
+                    .min_w(min_width)
+                    .min_h(20.0)
+                    .items_center()
                     .children(|ui| {
-                        ui.text(
-                            row.left
-                                .and_then(|line| line.old_lineno)
-                                .map(|number| number.to_string())
-                                .unwrap_or_default(),
+                        ui.container(
+                            Style::row()
+                                .w(SPLIT_LINE_NUMBER_WIDTH)
+                                .h(20.0)
+                                .pr(4.0)
+                                .justify_end()
+                                .items_center()
+                                .bg(left_bg),
                         )
-                        .text_sm()
-                        .mono()
-                        .muted();
-                    });
-                    ui.container(
-                        Style::row()
-                            .w(left_width)
-                            .h(20.0)
-                            .px(4.0)
-                            .items_center()
-                            .bg(left_bg),
-                    )
-                    .children(|ui| {
-                        if let Some(line) = row.left {
-                            render_code_line(
-                                ui,
-                                &line.content,
-                                left_spans,
-                                word_highlight_color(DiffLineKind::Del, &theme),
-                                Some((left_width - 8.0).max(0.0)),
-                            );
-                        }
-                    });
-                    ui.container(
-                        Style::row()
-                            .w(SPLIT_LINE_NUMBER_WIDTH)
-                            .h(20.0)
-                            .pr(4.0)
-                            .justify_end()
-                            .items_center()
-                            .bg(right_bg),
-                    )
-                    .children(|ui| {
-                        ui.text(
-                            row.right
-                                .and_then(|line| line.new_lineno)
-                                .map(|number| number.to_string())
-                                .unwrap_or_default(),
+                        .children(|ui| {
+                            ui.text(
+                                row.left
+                                    .and_then(|line| line.old_lineno)
+                                    .map(|number| number.to_string())
+                                    .unwrap_or_default(),
+                            )
+                            .text_sm()
+                            .mono()
+                            .muted();
+                        });
+                        ui.container(
+                            Style::row()
+                                .w(left_width)
+                                .h(20.0)
+                                .px(4.0)
+                                .items_center()
+                                .bg(left_bg),
                         )
-                        .text_sm()
-                        .mono()
-                        .muted();
+                        .children(|ui| {
+                            if let Some(line) = row.left {
+                                render_code_line(
+                                    ui,
+                                    &line.content,
+                                    left_spans,
+                                    word_highlight_color(DiffLineKind::Del, &theme),
+                                    Some((left_width - 8.0).max(0.0)),
+                                );
+                            }
+                        });
+                        ui.container(
+                            Style::row()
+                                .w(SPLIT_LINE_NUMBER_WIDTH)
+                                .h(20.0)
+                                .pr(4.0)
+                                .justify_end()
+                                .items_center()
+                                .bg(right_bg),
+                        )
+                        .children(|ui| {
+                            ui.text(
+                                row.right
+                                    .and_then(|line| line.new_lineno)
+                                    .map(|number| number.to_string())
+                                    .unwrap_or_default(),
+                            )
+                            .text_sm()
+                            .mono()
+                            .muted();
+                        });
+                        ui.container(
+                            Style::row()
+                                .w(right_width)
+                                .h(20.0)
+                                .px(4.0)
+                                .items_center()
+                                .bg(right_bg),
+                        )
+                        .children(|ui| {
+                            if let Some(line) = row.right {
+                                render_code_line(
+                                    ui,
+                                    &line.content,
+                                    right_spans,
+                                    word_highlight_color(DiffLineKind::Add, &theme),
+                                    Some((right_width - 8.0).max(0.0)),
+                                );
+                            }
+                        });
                     });
-                    ui.container(
-                        Style::row()
-                            .w(right_width)
-                            .h(20.0)
-                            .px(4.0)
-                            .items_center()
-                            .bg(right_bg),
-                    )
-                    .children(|ui| {
-                        if let Some(line) = row.right {
-                            render_code_line(
-                                ui,
-                                &line.content,
-                                right_spans,
-                                word_highlight_color(DiffLineKind::Add, &theme),
-                                Some((right_width - 8.0).max(0.0)),
-                            );
-                        }
-                    });
-                });
             }
         }
     });
@@ -814,16 +818,7 @@ pub fn render(
 ) {
     let theme = ui.theme();
     let resolved_old = old_path.or_else(|| diff.and_then(|value| value.old_path.as_deref()));
-    render_header(
-        ui,
-        path,
-        resolved_old,
-        kind,
-        conflict,
-        area,
-        diff,
-        mode,
-    );
+    render_header(ui, path, resolved_old, kind, conflict, area, diff, mode);
 
     if let Some(diff) = diff {
         if diff.truncated {
@@ -849,11 +844,7 @@ pub fn render(
                 });
         } else if diff.hunks.is_empty() {
             let message = if let Some(old) = resolved_old {
-                format!(
-                    "重命名 {} → {} · 无内容改动",
-                    old.display(),
-                    path.display()
-                )
+                format!("重命名 {} → {} · 无内容改动", old.display(), path.display())
             } else {
                 "没有内容差异".to_string()
             };
