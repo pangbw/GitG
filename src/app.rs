@@ -1850,12 +1850,27 @@ fn parse_size_value(raw: &str) -> Option<(f32, f32)> {
 }
 
 /// 未显式指定尺寸时，把默认窗口尺寸收缩到显示器工作区内；无需收缩返回 None。
+/// 默认尺寸是否超出工作区，超出则返回收缩后的**逻辑**尺寸。
+///
+/// `ui.window_size()` 报的是物理像素，`monitor.work_area` 是逻辑像素 —— 两边必须先对齐
+/// 到同一个单位再比，否则 2× 缩放下 1100×720 逻辑（=2200×1440 物理）会被当成装不进
+/// 1440×852 的工作区，凭空开出误枪。`scale_factor <= 0` 或非有限值时按 1.0 处理，
+/// 行为与引入这个参数之前完全一致（WSLg 出图路径是 scale_factor=1.0）。
 pub fn clamp_default_size(
     window_w: f32,
     window_h: f32,
     work_w: f32,
     work_h: f32,
+    scale_factor: f32,
 ) -> Option<(f32, f32)> {
+    let scale = if scale_factor.is_finite() && scale_factor > 0.01 {
+        scale_factor
+    } else {
+        1.0
+    };
+    // 物理 -> 逻辑，之后所有比较与返回值都在逻辑单位里。
+    let window_w = window_w / scale;
+    let window_h = window_h / scale;
     let max_w = (work_w - 8.0).max(320.0);
     let max_h = (work_h - 32.0).max(240.0);
     if window_w > max_w || window_h > max_h {
@@ -1924,11 +1939,15 @@ impl GitGApp {
             return;
         };
         let (w, h) = ui.window_size();
-        if let Some((nw, nh)) = clamp_default_size(w, h, monitor.work_area.w, monitor.work_area.h) {
+        // 现读，不复用自适应那步存下来的值：显示器中途换缩放比时存值会过期。
+        let scale_factor = ui.scale_factor();
+        if let Some((nw, nh)) =
+            clamp_default_size(w, h, monitor.work_area.w, monitor.work_area.h, scale_factor)
+        {
             self.size_clamped = true;
             ui.set_window_size(nw, nh);
             eprintln!(
-                "[gitg] clamp window {w:.0}x{h:.0} -> {nw:.0}x{nh:.0} (work area {:.0}x{:.0})",
+                "[gitg] clamp window {w:.0}x{h:.0}phys -> {nw:.0}x{nh:.0} logical (work area {:.0}x{:.0} logical, scale_factor={scale_factor:.2})",
                 monitor.work_area.w, monitor.work_area.h
             );
         }
@@ -2600,17 +2619,98 @@ mod tests {
     }
 
     #[test]
+    /// 单位对齐的表驱动用例：物理尺寸 + scale_factor 进，逻辑结果出。
+    #[test]
+    fn clamp_default_size_compares_in_logical_units() {
+        // (window_w, window_h, work_w, work_h, scale_factor, 期望结果)
+        let cases: &[(&str, f32, f32, f32, f32, f32, Option<(f32, f32)>)] = &[
+            // 2× 下 1100×720 逻辑 = 2200×1440 物理，工作区 1440×852 逻辑：装得下，不该裁。
+            // 这条就是宿主上误开那一枪的反例。
+            ("2x fits", 2200.0, 1440.0, 1440.0, 852.0, 2.0, None),
+            // 真超出：2000×1200 逻辑 = 4000×2880 物理，工作区 1440×852 逻辑
+            // -> 收缩到 1432×820（logical）。
+            (
+                "2x over",
+                4000.0,
+                2880.0,
+                1440.0,
+                852.0,
+                2.0,
+                Some((1432.0, 820.0)),
+            ),
+            // scale_factor=1.0：物理就是逻辑，行为与旧逻辑逐字一致。
+            ("1x fits", 1100.0, 720.0, 1440.0, 852.0, 1.0, None),
+            (
+                "1x over",
+                2000.0,
+                1200.0,
+                1440.0,
+                852.0,
+                1.0,
+                Some((1432.0, 820.0)),
+            ),
+            // 边界：刚好等于上限不裁。
+            ("at limit", 1432.0, 820.0, 1440.0, 852.0, 1.0, None),
+            (
+                "one over",
+                1433.0,
+                820.0,
+                1440.0,
+                852.0,
+                1.0,
+                Some((1432.0, 820.0)),
+            ),
+            // 坏 scale_factor 退化成 1.0，不 panic 也不除零。
+            ("bad scale zero", 1100.0, 720.0, 1440.0, 852.0, 0.0, None),
+            (
+                "bad scale nan",
+                1100.0,
+                720.0,
+                1440.0,
+                852.0,
+                f32::NAN,
+                None,
+            ),
+            (
+                "bad scale negative",
+                2000.0,
+                1200.0,
+                1440.0,
+                852.0,
+                -2.0,
+                Some((1432.0, 820.0)),
+            ),
+            // 极小工作区时下限保护仍然生效（320×240）。
+            (
+                "tiny work area",
+                400.0,
+                300.0,
+                100.0,
+                100.0,
+                1.0,
+                Some((320.0, 240.0)),
+            ),
+        ];
+        for (name, w, h, ww, wh, scale, expected) in cases {
+            assert_eq!(
+                clamp_default_size(*w, *h, *ww, *wh, *scale),
+                *expected,
+                "case={name}"
+            );
+        }
+    }
+
     fn clamp_default_size_fits_or_shrinks_into_work_area() {
         // 工作区足够大：不收缩。
-        assert_eq!(clamp_default_size(1100.0, 720.0, 1440.0, 900.0), None);
+        assert_eq!(clamp_default_size(1100.0, 720.0, 1440.0, 900.0, 1.0), None);
         // 1366×768 @125%（逻辑工作区 1093×614）：默认 1100×720 超界 -> 收缩。
         assert_eq!(
-            clamp_default_size(1100.0, 720.0, 1093.0, 614.0),
+            clamp_default_size(1100.0, 720.0, 1093.0, 614.0, 1.0),
             Some((1085.0, 582.0))
         );
         // 只有高度超界。
         assert_eq!(
-            clamp_default_size(900.0, 720.0, 1440.0, 600.0),
+            clamp_default_size(900.0, 720.0, 1440.0, 600.0, 1.0),
             Some((900.0, 568.0))
         );
     }
