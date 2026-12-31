@@ -1958,6 +1958,17 @@ impl GitGApp {
                 "[gitg] clamp window {w:.0}x{h:.0}phys -> {nw:.0}x{nh:.0} logical (work area {:.0}x{:.0} logical, scale_factor={scale_factor:.2})",
                 monitor.work_area.w, monitor.work_area.h
             );
+        } else {
+            // clamp 没开火时也要把窗口按逻辑尺寸显式写一次：实测不写的话窗口根本不会被
+            // 创建出来（主窗口枚举为空），而自适应刚改过 scale，window_size() 与
+            // work_area 已经不同源。
+            self.size_clamped = true;
+            let lw = w / scale_factor;
+            let lh = h / scale_factor;
+            ui.set_window_size(lw, lh);
+            eprintln!(
+                "[gitg] size normalize {w:.0}x{h:.0}phys -> {lw:.0}x{lh:.0} logical (no clamp, scale_factor={scale_factor:.2})"
+            );
         }
     }
 
