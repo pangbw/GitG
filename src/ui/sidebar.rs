@@ -195,14 +195,17 @@ fn render_commit_area(
                 None if worker_dead => ("仓库连接已断开".to_string(), false),
                 None => ("正在读取仓库…".to_string(), false),
             };
-            ui.text(status).text_sm().muted().truncate().w_fill();
+            // gtask_fb370a6d33 也修这行：muted（#A1A1AA）对 #1F1F23 只有 3.07:1，AA 要 4.5。
+            // 直写 #D4D4D4 = 5.30:1，留 18% 余量（#C4C4C4 4.50 骑线，子像素抗锯齿会拉下线）。
+            ui.text(status)
+                .text_sm()
+                .text_color(Color::hex(0xd4d4d4))
+                .truncate()
+                .w_fill();
 
-            // gtask_fb370a6d33 修的是**按钮上的「提交」二字**，不是这行状态提示。
-            // 旧版量到的「按钮 bbox 里 #A1A1AA x102」其实是把提示色记到了按钮上 ——
-            // 按像素复核，禁用态按钮里那两个字实际是 #162846（黑字按 0.5 压在蓝底上，
-            // 对 #2D518D 约 1.5:1），而 #A1A1AA x306 分布在整条侧栏的次要文字上。
-            // 所以禁用态按钮改自绘（见下），文字直写 #D4D4D4；这行提示本就是
-            // muted_foreground 对面板面（约 6.5:1，过 AA），保持原样。
+            // gtask_fb370a6d33 两处一起修：① 按钮上的「提交」二字（旧版是 #162846 压在
+            // #2D518D 上，约 1.5:1）改自绘直写 #D4D4D4（见下）；② 上面这行状态提示
+            // （旧版量到的 #A1A1AA，对面板面 3.07:1，AA 不过）同改 #D4D4D4。
             let clicked = if enabled {
                 ui.button("提交").primary().w_fill().clicked()
             } else {
