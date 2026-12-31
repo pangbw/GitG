@@ -122,6 +122,14 @@ mise exec -- cargo clippy --all-targets
   - **验收注意事项（两个坑都是实验三发换来的）**：① `set_window_size` 不创建窗口；Windows 宿主上窗口落地依赖 `set_zoom` 的副作用（值 1.0 即可，实测三发对照：不调→只剩辅助窗口，调→窗口出现）。所以隐式分支**恰好一次** `set_zoom(1.0)`，契约由 `zoom_calls` 的单测钉住。② 量窗口前**至少等 12 秒** —— 8 秒时枚举会只看到辅助窗口，误判成「窗口不出现」。③ 左栏比例用**净面板口径**：560/2200 = 25.45%，对应规格里的 280 逻辑 px；算上 13px 窗口边框是 573/2200 = 26.05%，别混用。
   - **验收截图用重试门脚本**：`demo/windows/acceptance-shot.ps1` —— 启动 → 等 12 秒 → 枚举窗口 → 主窗口不在位就重开，最多 5 轮。以窗口枚举为准，不以日志为准（抖动时两种日志一样）。它同时做了 `SetProcessDpiAwarenessContext(-4)`，量到的就是真实坐标，不用再乘 2。
   `source` 三取一：`embedded`（编进二进制）/ `exe_dir`（exe 同级 `assets/fonts/`）/ `font_dir`（`GITG_FONT_DIR`）。
+- 测试工装（Windows，第二桌面）：`baseline-window-vd.ps1` —— `CreateDesktop` 建私有桌面
+  `GitGTest`，`CreateProcess` 带 `STARTUPINFO.lpDesktop` 起 gitg，窗口生在第二桌面、Owner 当前桌面
+  零闪现零抢焦点；枚举一律走 `EnumDesktopWindows`（`EnumWindows` 是桌面作用域的，看不见别的桌面）。
+  跨桌面抓图必须 `PrintWindow(hwnd, hdc, 3)`（`PW_CLIENTONLY|PW_RENDERFULLCONTENT`）拿真帧；
+  `flag=1` 在非活动桌面全是 `#000000`（实测）。抓图进程自己要先
+  `SetProcessDpiAwarenessContext(-4)`，否则 `GetClientRect` 给未缩放坐标。T20 的 40 轮数据
+  （`0 PARKED/40`，严格读法见 `KNOWN-PLACEHOLDERS.md`）与逐轮落盘见预览包
+  `t20-40rounds-2027-01-01.txt`。
 - 符号字形（▷ / ◐ 等）目前是碰字体里存在的码位，后续应改为 cpui 图标组件；
 
 ## 目录结构

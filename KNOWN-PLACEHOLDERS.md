@@ -30,9 +30,14 @@
   现在禁用态自绘同尺寸按钮面（高 `control_height`、圆角 `radius`、全宽居中）：底色仍取
   主色按 `disabled_opacity` 叠面板面（暗色 = `#2D518D`，与旧版逐位一致），文字直写
   `#D4D4D4`（对 `#2D518D` = 5.30:1）。启用态（`#3B82F6` 底 + 黑字）与开关/勾选色不受影响。
-  另记一笔：`apply_theme` 首帧 `set_themes(Theme::light(), Theme::dark())` 会把 `main.rs`
-  `tune_theme` 设的 `disabled_opacity` 重置回 0.5 —— 之前 0.7/0.9 的 A/B 逐位相同就是这个
-  原因，不是按钮不吃这个字段（待后续单独修）。
+  另记一笔（**A/B 之谜已结案**）：`apply_theme` 首帧
+  `set_themes(Theme::light(), Theme::dark())` 会把 `main.rs` `tune_theme` 设的
+  `disabled_opacity` 重置回 0.5 —— 之前 0.7/0.9 两发 A/B 渲染逐位相同的真因就在这：
+  两发 exe 的 knob 改动都被首帧重置吃掉了，跑的其实是同一个 0.5。不是「按钮不吃这个
+  字段」，也不是「合成模型错了」。现在禁用态按钮已改自绘、两色直接从 `theme.accent` /
+  `theme.surface` / `theme.disabled_opacity` 现算（`disabled_commit_button_colors`），
+  不再依赖 CPUI 的整子树压暗路径，这个重置对验收面的影响已收口；首帧重置本身要不要
+  修（重放 tune_theme）留给启用态需要动 opacity 的那天。
 - **窗口落地抖动（`07975a8` 补救）**：同一份 exe 反复启动，主窗口有时停在
   `-32000,-32000 199x34` 停放位不动；探针钉住原因是「居中算完时窗口还没创建」。
   补救：探针头 30 帧里 `raw` 从 None 变 Some 的那一帧补一次 `SetWindowPos` 居中
