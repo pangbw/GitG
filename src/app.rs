@@ -9,6 +9,7 @@ use crate::git::types::{
     SyncProgress,
 };
 use crate::git::worker::{EventRx, OpKind, OpOutcome, RepoEvent, RepoHandle};
+use crate::git::{GitError, GitErrorKind};
 
 /// toast 保持可见的时长。
 pub const TOAST_DURATION: Duration = Duration::from_secs(3);
@@ -73,23 +74,43 @@ pub struct Toast {
     pub message: String,
     pub kind: ToastKind,
     pub at: Instant,
+    /// 底层原始错误（`code: message`）；主文案只放可读提示，原文放在这里的悬停提示中。
+    pub detail: String,
 }
 
 impl Toast {
     pub fn info(message: impl Into<String>) -> Self {
+        let message = message.into();
+        if std::env::var_os("GITG_TRACE_TOAST").is_some() {
+            eprintln!("[gitg] toast info {message}");
+        }
         Self {
-            message: message.into(),
+            message,
             kind: ToastKind::Info,
             at: Instant::now(),
+            detail: String::new(),
         }
     }
 
     pub fn error(message: impl Into<String>) -> Self {
+        let message = message.into();
+        // GITG_TRACE_TOAST=1：把 toast 文案打到日志，截图脚本据此校验文案而不是靠肉眼。
+        if std::env::var_os("GITG_TRACE_TOAST").is_some() {
+            eprintln!("[gitg] toast error {message}");
+        }
         Self {
-            message: message.into(),
+            message,
             kind: ToastKind::Error,
             at: Instant::now(),
+            detail: String::new(),
         }
+    }
+
+    /// 从 `GitError` 构造错误 toast：可读文案进主文案，`detail` 里的原始错误进悬停提示。
+    pub fn git_error(err: &GitError) -> Self {
+        let mut toast = Self::error(err.user_message.clone());
+        toast.detail = err.detail.clone();
+        toast
     }
 }
 
@@ -973,7 +994,7 @@ impl GitGApp {
         if let Some(argument) = first_positional_arg(&args) {
             let path = PathBuf::from(argument);
             if let Err(err) = app.open_repo(&path) {
-                app.view.toast = Some(Toast::error(err.user_message));
+                app.view.toast = Some(Toast::git_error(&err));
             }
         }
         app
@@ -1337,7 +1358,7 @@ impl GitGApp {
                         match result {
                             Ok(meta) => session.meta = Some(meta),
                             Err(err) => {
-                                view.toast = Some(Toast::error(err.user_message));
+                                view.toast = Some(Toast::git_error(&err));
                             }
                         }
                     }
@@ -1357,7 +1378,7 @@ impl GitGApp {
                                 Ok(detail) => session.detail = Some(detail),
                                 Err(err) => {
                                     session.detail = None;
-                                    view.toast = Some(Toast::error(err.user_message));
+                                    view.toast = Some(Toast::git_error(&err));
                                 }
                             }
                         }
@@ -1381,7 +1402,7 @@ impl GitGApp {
                                 }
                                 Err(err) => {
                                     session.drawer_diff = None;
-                                    view.toast = Some(Toast::error(err.user_message));
+                                    view.toast = Some(Toast::git_error(&err));
                                 }
                             }
                         }
@@ -1406,7 +1427,7 @@ impl GitGApp {
                                 }
                                 Err(err) => {
                                     session.drawer_diff = None;
-                                    view.toast = Some(Toast::error(err.user_message));
+                                    view.toast = Some(Toast::git_error(&err));
                                 }
                             }
                         }
@@ -1429,7 +1450,7 @@ impl GitGApp {
                         }
                     }
                     RepoEvent::Error(err) => {
-                        view.toast = Some(Toast::error(err.user_message));
+                        view.toast = Some(Toast::git_error(&err));
                     }
                     RepoEvent::OpFinished { op, result, .. } => {
                         // 写操作后续的自动快照复用当前 generation，允许重新请求 stats。
@@ -1492,7 +1513,7 @@ impl GitGApp {
                                 }
                             }
                             (_, Err(err)) => {
-                                view.toast = Some(Toast::error(err.user_message));
+                                view.toast = Some(Toast::git_error(&err));
                             }
                         }
                     }
@@ -3558,6 +3579,23 @@ mod tests {
             },
             Vec::new(),
         )
+    }
+
+    #[test]
+    fn toast_from_git_error_keeps_readable_text_and_raw_detail() {
+        let err = GitError {
+            kind: GitErrorKind::Auth,
+            user_message: "认证失败 · 请检查令牌、凭据助手或 SSH 密钥".to_string(),
+            detail: "Auth: unexpected http status code: 401".to_string(),
+        };
+        let toast = Toast::git_error(&err);
+        // 主文案只有可读提示，底层原文留在 detail 里供悬停/复制。
+        assert_eq!(toast.kind, ToastKind::Error);
+        assert_eq!(toast.message, err.user_message);
+        assert!(!toast.message.contains("unexpected http"));
+        assert_eq!(toast.detail, err.detail);
+        // 没有底层错误时 detail 为空，不挂悬停提示。
+        assert!(Toast::info("已提交 abc1234").detail.is_empty());
     }
 
     #[test]

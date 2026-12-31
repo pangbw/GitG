@@ -180,7 +180,7 @@ fn render_empty_state(ui: &mut Ui<'_>, app: &mut GitGApp) {
     if let Some(path) = open_path
         && let Err(err) = app.open_repo(&path)
     {
-        app.view.toast = Some(Toast::error(err.user_message));
+        app.view.toast = Some(Toast::git_error(&err));
     }
 }
 

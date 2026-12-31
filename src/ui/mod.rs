@@ -18,7 +18,7 @@ pub fn render(ui: &mut Ui<'_>, app: &mut GitGApp) {
         .view
         .toast
         .as_ref()
-        .map(|toast| (toast.message.clone(), toast.kind));
+        .map(|toast| (toast.message.clone(), toast.kind, toast.detail.clone()));
 
     ui.stack().fill().children(|ui| {
         ui.column().fill().children(|ui| {
@@ -35,25 +35,30 @@ pub fn render(ui: &mut Ui<'_>, app: &mut GitGApp) {
 
         modal::render(ui, app);
 
-        if let Some((message, kind)) = toast {
+        if let Some((message, kind, detail)) = toast {
             let (background, foreground) = match kind {
                 ToastKind::Info => (theme.tooltip, theme.tooltip_foreground),
                 ToastKind::Error => (theme.danger, theme.danger_foreground),
             };
-            ui.container(
-                Style::row()
-                    .absolute()
-                    .bottom(16)
-                    .right(16)
-                    .max_w(420)
-                    .p(10)
-                    .rounded(theme.radius)
-                    .bg(background)
-                    .shadow(12, 2, theme.shadow),
-            )
-            .children(|ui| {
-                ui.text(message).text_sm().text_color(foreground);
-            });
+            let ((), response) = ui
+                .container(
+                    Style::row()
+                        .absolute()
+                        .bottom(16)
+                        .right(16)
+                        .max_w(420)
+                        .p(10)
+                        .rounded(theme.radius)
+                        .bg(background)
+                        .shadow(12, 2, theme.shadow),
+                )
+                .children_with_response(|ui| {
+                    ui.text(message).text_sm().text_color(foreground);
+                });
+            // 有底层原文时挂悬停提示，主文案保持不变。
+            if !detail.is_empty() {
+                ui.tooltip(&response, detail);
+            }
         }
 
         if ui.files_hovering() {

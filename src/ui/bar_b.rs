@@ -160,7 +160,7 @@ fn apply_action(app: &mut GitGApp, action: BarAction) {
         BarAction::CloseRepo(index) => app.close_repo(index),
         BarAction::OpenPath(path) | BarAction::WorktreePath(path) => {
             if let Err(err) = app.open_repo(&path) {
-                app.view.toast = Some(crate::app::Toast::error(err.user_message));
+                app.view.toast = Some(crate::app::Toast::git_error(&err));
             }
         }
         BarAction::Toast(message) => {
@@ -510,6 +510,21 @@ fn toolbar_button(
             }
         });
     ui.tooltip(&response, tooltip);
+    // GITG_DEBUG_LAYOUT=1：打印同步按钮的客户区坐标，供截图脚本精确定位点击点。
+    if std::env::var_os("GITG_DEBUG_LAYOUT").is_some() {
+        use std::cell::RefCell;
+        thread_local! {
+            static LAST: RefCell<Option<Rect>> = const { RefCell::new(None) };
+        }
+        LAST.with(|last| {
+            let rect = response.rect();
+            let mut last = last.borrow_mut();
+            if last.as_ref() != Some(&rect) {
+                *last = Some(rect);
+                eprintln!("[gitg] layout {label:?} rect={rect:?}");
+            }
+        });
+    }
     response
 }
 
