@@ -1932,14 +1932,11 @@ impl GitGApp {
                 // 隐式路径**无条件调一次 set_zoom**，包括不补偿的 1.0：实测
                 // set_window_size 自己不会让窗口落地，窗口是 set_zoom 的副作用 ——
                 // 不调它时按 pid 枚举只剩辅助窗口。值仍然是 auto_zoom_target 的结果，
-                // 现在恒为 1.0，所以内容不再被摊薄。
+                // 现在恒为 1.0，所以内容不再被摊薄。按 @rust 的裁决**不打专属日志行**：
+                // 证据由通用的 `[gitg] window=… zoom=… applied_zoom=… source=…` 那行给出。
                 let auto = auto_zoom_target(ui.scale_factor(), self.requested_zoom).unwrap_or(1.0);
                 self.applied_zoom = Some(auto);
                 ui.set_zoom(auto);
-                eprintln!(
-                    "[gitg] zoom no-op {auto:.2} (scale_factor={:.2} source=none) triggers window creation",
-                    ui.scale_factor()
-                );
             }
         }
         if !self.size_applied {
