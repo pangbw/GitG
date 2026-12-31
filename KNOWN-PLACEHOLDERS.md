@@ -37,21 +37,27 @@
   `-32000,-32000 199x34` 停放位不动；探针钉住原因是「居中算完时窗口还没创建」。
   补救：探针头 30 帧里 `raw` 从 None 变 Some 的那一帧补一次 `SetWindowPos` 居中
   （幂等：只认刚出现那一帧，且只在 x < -1000 时动）。**40 轮正式口径**
-  （`baseline-window-vd.ps1`，第二桌面 `GitGTest`，2027-01-01 05:04–05:12，两发同一份
-  exe sha256 `92CA7EF1DFC3`）：`OK_SIZE/OK_CONTENT 39/40`、`PARKED 0/40`、`MISSED 0`、
-  `NOWINDOW 1`（s2 的 r19）。那 1 轮**不是 T20 抖动复发**：它自己的 app 日志写着
-  `diag placement placed x=584 y=217 outer=1393x947 sf=1.25`，窗口摆好了，是工装枚举
-  `seen=0` 没看见 —— 记在工装账上。其余 39 轮每轮 `sep_x=350/350`、
-  `2D518D_h=40(y848..887)`、`3B82F6_h=21(y579..599)`、`button_h=40(from=2D518D)`、
-  截图非纯色（distinct≈1098、最大色占比 45%）。**并且 `diag remedy ok=false` 40/40** ——
-  40 轮窗口全都一落地就位，补救一次都没被触发，也就是**补救路径本身在真机上仍未被执行过**，
-  这一笔要诚实记着，不能算「修好了」。验收口径不变：**启动 → 等 12 秒 → 枚举窗口 →
-  不在位就重开，最多 5 轮**（`demo/windows/acceptance-shot.ps1`）。
+  （`baseline-window-vd.ps1`，第二桌面 `GitGTest`，2027-01-01 05:00–05:12，两发同一份
+  exe sha256 `92CA7EF1DFC3`）：`OK_SIZE/OK_CONTENT 40/40`、`PARKED 0/40`、`NOWINDOW 0`、
+  `MISSED 0`（逐轮数据 `gitg-preview/windows-preview/t20-40rounds-2027-01-01.txt`）。
+  每轮 `sep_x=350/350`、`2D518D_h=40(y848..887)`、`3B82F6_h=21(y579..599)`、
+  `button_h=40(from=2D518D)`、截图非纯色（distinct≈1097、最大色占比 45%）。
+  **诚实脚注（@rust 裁）：41/41 轮（含 1 轮硬门）`diag remedy ok=false`，补救路径一次都没被
+  行使** —— 40 轮窗口全都一落地就位（x < -1000 从未出现）。所以这 40/40 的严格读法是
+  「**补救在场的前提下 PARKED 未复现**」，不是「补救证明有效」；且第二桌面本身可能改变了
+  失败形态（历轮 PARKED 全在活动桌面上量的）。别让后人把「没触发」读成「不需要」。
+  验收口径不变：**启动 → 等 12 秒 → 枚举窗口 → 不在位就重开，最多 5 轮**
+  （`demo/windows/acceptance-shot.ps1`）。
 - **测试工装（第二桌面）**：`baseline-window.ps1` 默认 `CreateDesktop` 建私有桌面 `GitGTest`、
   `CreateProcess` 带 `STARTUPINFO.lpDesktop` 起 gitg，枚举一律走 `EnumDesktopWindows`
   （`EnumWindows` 看不见别的桌面上的窗口），Owner 当前桌面零闪现、零焦点抢占。
   跨桌面截图必须用 `PrintWindow(hwnd, hdc, 3)`（`PW_CLIENTONLY|PW_RENDERFULLCONTENT`），
-  `flag=1` 在非活动桌面上拿到的全是 `#000000`。`-ActiveDesktop` 回退到旧的活动桌面路径。
+  `flag=1` 在非活动桌面上拿到的全是 `#000000` —— **实测结案，不是推演**：`flag=3` 在
+  非活动桌面拿真帧（40/40 轮 distinct≈1097、最大色占比 45%、sep_x=350 可从截图解析）。
+  节流风险在 flag 上，不在桌面可见性上。另：**抓图进程自己必须先
+  `SetProcessDpiAwarenessContext(-4)`**，否则 `GetClientRect` 拿到的是未缩放坐标
+  （1100×720 而非 1375×900），按钮带会整段扫空 —— 这个坑今晚踩了三次。
+  `-ActiveDesktop` 回退到旧的活动桌面路径。
 - **窗口靠 `set_zoom` 的副作用落地**：`set_window_size` 自己不会创建窗口 —— 不调
   `set_zoom` 时按 pid 枚举只剩辅助窗口。所以隐式路径**无条件调一次 `set_zoom`**，
   值取 `auto_zoom_target` 的结果（现在恒 1.0，即不补偿）。
