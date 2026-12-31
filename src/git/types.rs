@@ -419,3 +419,9 @@ mod tests {
         assert!(!capabilities.hooks_supported);
     }
 }
+
+pub fn progress_percent(done: u64, total: Option<u64>) -> Option<u8> {
+    total
+        .filter(|total| *total > 0)
+        .map(|total| ((done.saturating_mul(100)) / total).min(255) as u8)
+}

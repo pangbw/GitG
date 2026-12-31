@@ -21,7 +21,7 @@ use super::types::{
     BranchInfo, Capabilities, Change, CommitDetail, CommitFile, ConflictEntry, DiffArea, DiffLine,
     DiffLineKind, EdgeKind, EntryKind, FileDiff, FileStat, FileStatus, GraphEdge, GraphPage,
     GraphRow, HeadState, Hunk, PullStrategy, PushOptions, PushOutcome, RefBadge, RefKind,
-    RepoOpState, Snapshot, SyncOp, SyncProgress, WorktreeInfo,
+    RepoOpState, Snapshot, SyncOp, SyncProgress, WorktreeInfo, progress_percent,
 };
 
 /// [`FileDiff`] 中保留的最大 diff 行数。
@@ -2462,12 +2462,6 @@ fn conflict_error(index: &git2::Index) -> GitError {
         .unwrap_or(0)
         .max(1);
     GitError::new(GitErrorKind::Conflict, format!("还有 {count} 个冲突未解决"))
-}
-
-fn progress_percent(done: u64, total: Option<u64>) -> Option<u8> {
-    total
-        .filter(|total| *total > 0)
-        .map(|total| ((done.saturating_mul(100)) / total).min(255) as u8)
 }
 
 /// 进度追踪日志：`GITG_TRACE_PROGRESS=1` 时打印底层进度回调与 Job 发布两侧，

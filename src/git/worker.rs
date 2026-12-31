@@ -559,7 +559,9 @@ impl JobHandle {
                 if let Some(sync) = guard.pending_progress.take() {
                     if crate::git::git2_engine::trace_progress_enabled() {
                         eprintln!(
-                            "[gitg] job progress publish id={id} stage={} done={} total={}",
+                            "[gitg] job progress publish id={id} label={:?} op={:?} stage={} done={} total={}",
+                            label_for_thread.clone(),
+                            sync.op,
                             sync.stage,
                             sync.done,
                             sync.total

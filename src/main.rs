@@ -1,4 +1,5 @@
 mod app;
+mod demo;
 mod git;
 mod recent;
 mod ui;
