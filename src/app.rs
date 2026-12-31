@@ -3,13 +3,13 @@ use std::time::{Duration, Instant};
 
 use cpui::{App, Appearance, Key, Shortcut, Theme, Ui};
 
+use crate::git::GitError;
 use crate::git::types::{
     CommitDetail, DiffArea, EntryKind, FileDiff, FileStat, GraphRow, HeadState, Job, JobState,
     PullStrategy, PushOptions, PushOutcome, RefKind, RepoMeta, RepoOpState, Snapshot, SyncOp,
     SyncProgress,
 };
 use crate::git::worker::{EventRx, OpKind, OpOutcome, RepoEvent, RepoHandle};
-use crate::git::{GitError, GitErrorKind};
 
 /// toast 保持可见的时长。
 pub const TOAST_DURATION: Duration = Duration::from_secs(3);
@@ -1003,6 +1003,8 @@ pub struct GitGApp {
     pub diag_monitor_at_ms: Option<u64>,
     /// 为了等 monitor 就绪已经跳过的帧数；超过上限就不再等，避免窗口永远不出现。
     pub zoom_wait_frames: u32,
+    /// T20 第二层探针：上一次量到的 outer 位置/尺寸，用于去重。
+    pub last_placement: Option<(i32, i32, u32, u32)>,
 }
 
 impl GitGApp {
@@ -1768,6 +1770,84 @@ pub fn window_size_request(requested: Option<(f32, f32)>) -> ((f32, f32), bool) 
 /// 不能无限等，否则窗口永远不出现。
 pub const MAX_ZOOM_WAIT_FRAMES: u32 = 120;
 
+/// T20 第二层诊断探针：从 app 侧量主窗口的实际 outer 位置与尺寸。
+///
+/// CPUI 不把 winit 的 window handle 暴露出来（`move_to_middle` 是私有的），
+/// 所以拿 x/y 只能走 Win32。`199x34` 这个指纹本身已经指向两种可能：
+/// 居中计算拿到未初始化的 outer_size，或者 move 之后被 winit 的摆放覆盖。
+/// 时序数据分不出这两种，得从 app 侧看。
+///
+/// 返回 `None` 表示还没量到（窗口未创建），调用方据此打「探针没触发」那一档。
+#[cfg(target_os = "windows")]
+pub fn probe_window_rect() -> Option<(i32, i32, u32, u32)> {
+    unsafe extern "system" {
+        fn EnumWindows(proc: EnumWindowsProc, lparam: isize) -> i32;
+        fn GetWindowTextW(hwnd: isize, buf: *mut u16, n: i32) -> i32;
+        fn IsWindowVisible(hwnd: isize) -> i32;
+        fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+        fn GetWindowRect(hwnd: isize, rect: *mut Rect) -> i32;
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+    type EnumWindowsProc = unsafe extern "system" fn(isize, isize) -> i32;
+
+    let mut found: Option<(i32, i32, u32, u32)> = None;
+    let me = std::process::id();
+
+    unsafe extern "system" fn cb(hwnd: isize, lparam: isize) -> i32 {
+        let found = &mut *(lparam as *mut Option<(i32, i32, u32, u32)>);
+        let mut pid: u32 = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if pid != me {
+            return 1;
+        }
+        if unsafe { IsWindowVisible(hwnd) } == 0 {
+            return 1;
+        }
+        let mut buf = [0u16; 512];
+        let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), 512) };
+        if len <= 0 {
+            return 1;
+        }
+        let title = String::from_utf16_lossy(&buf[..len as usize]);
+        if title != "GitG" {
+            return 1;
+        }
+        let mut r = Rect::default();
+        if unsafe { GetWindowRect(hwnd, &mut r) } == 0 {
+            return 1;
+        }
+        // 只认摆好位的候选：停放位 (-32000) 也算，因为那正是我们要量的东西。
+        *found = Some((
+            r.left,
+            r.top,
+            (r.right - r.left) as u32,
+            (r.bottom - r.top) as u32,
+        ));
+        0
+    }
+
+    unsafe {
+        EnumWindows(
+            Some(cb),
+            &mut found as *mut Option<(i32, i32, u32, u32)> as isize,
+        )
+    };
+    found
+}
+
+/// 非 Windows 平台：探针没有可用的量法，返回 None。
+#[cfg(not(target_os = "windows"))]
+pub fn probe_window_rect() -> Option<(i32, i32, u32, u32)> {
+    None
+}
+
 /// 进程启动以来的毫秒数。T20 诊断用：竞态的两个时间点（monitor 就绪 / zoom 下发）
 /// 都要相对同一个基准才能比。
 pub fn boot_ms() -> u64 {
@@ -2034,6 +2114,25 @@ impl GitGApp {
         }
     }
 
+    /// T20 第二层探针：主窗口 outer 位置/尺寸变化时打一行。
+    /// 只在变化时打 —— 每帧都打会刷掉日志。
+    fn log_placement_probe(&mut self, ui: &mut Ui<'_>) {
+        let Some((x, y, w, h)) = probe_window_rect() else {
+            return;
+        };
+        if self.last_placement == Some((x, y, w, h)) {
+            return;
+        }
+        self.last_placement = Some((x, y, w, h));
+        let parked = x < -1000;
+        let tag = if parked { "PARKED" } else { "placed" };
+        eprintln!(
+            "[gitg] diag placement {tag} x={x} y={y} outer={w}x{h} sf={:.2} monitor_ready={}",
+            ui.scale_factor(),
+            self.diag_monitor_at_ms.is_some()
+        );
+    }
+
     /// 记录首次拿到 window_monitor 的时刻，只打一次。
     fn log_monitor_ready(&mut self, ui: &mut Ui<'_>) {
         if self.diag_monitor_at_ms.is_some() {
@@ -2119,6 +2218,7 @@ impl App for GitGApp {
         // monitor 就绪的诊断要先打：修法的判别信号就是「monitor ready 先于 zoom applied」，
         // 两行都在这一个帧路径里产出，顺序写反就把时序说反了。
         self.log_monitor_ready(ui);
+        self.log_placement_probe(ui);
         self.apply_requested_zoom(ui);
         self.clamp_default_size(ui);
         self.log_viewport(ui);
