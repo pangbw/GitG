@@ -1007,6 +1007,8 @@ pub struct GitGApp {
     pub last_placement: Option<(i32, i32, u32, u32)>,
     /// 探针已经跑了多少帧。
     pub probe_frames: u32,
+    /// 补救只跑一次：窗口出现的那一帧。
+    pub probe_window_seen: Option<()>,
 }
 
 impl GitGApp {
@@ -1854,6 +1856,107 @@ pub fn probe_window_rect() -> Option<(i32, i32, u32, u32)> {
     found
 }
 
+/// 补救窗口落停放位：把左上角摆到屏幕中央（物理像素，SetWindowPos 要物理）。
+///
+/// @rust 裁法：头 N 帧里探针 raw 从 None 变 Some 的那一帧（窗口刚创建、还没被摆好），
+/// 显式补一次居中。PARKED 轮 = 居中算完时窗口还没创建，创建后摆放拿的是未初始化
+/// outer_size，落 -32000,-32000。补救幂等：只认刚出现那一帧 + 只在停放位时动。
+///
+/// 坐标系：GetWindowRect/SetWindowPos 全程物理，不用换算。
+#[cfg(target_os = "windows")]
+pub fn remedy_place_parked(hwnd: isize) -> bool {
+    unsafe extern "system" {
+        fn GetSystemMetrics(index: i32) -> i32;
+        fn GetWindowRect(hwnd: isize, rect: *mut RemedyRect) -> i32;
+        fn SetWindowPos(
+            hwnd: isize,
+            after: isize,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> i32;
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct RemedyRect {
+        pub left: i32,
+        pub top: i32,
+        pub right: i32,
+        pub bottom: i32,
+    }
+    const SM_CXSCREEN: i32 = 0;
+    const SM_CYSCREEN: i32 = 1;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOSIZE: u32 = 0x0001;
+
+    let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    let mut r = RemedyRect::default();
+    if unsafe { GetWindowRect(hwnd, &mut r) } == 0 {
+        return false;
+    }
+    if r.left > -1000 {
+        return false;
+    }
+    let w = r.right - r.left;
+    let h = r.bottom - r.top;
+    let x = (sw - w) / 2;
+    let y = (sh - h) / 2;
+    unsafe { SetWindowPos(hwnd, 0, x, y, 0, 0, SWP_NOZORDER | SWP_NOSIZE) != 0 }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn remedy_place_parked(_hwnd: isize) -> bool {
+    false
+}
+
+/// 拿到主窗口句柄（补救需要它）。
+#[cfg(target_os = "windows")]
+pub fn probe_window_hwnd() -> Option<isize> {
+    unsafe extern "system" {
+        fn EnumWindows(proc: unsafe extern "system" fn(isize, isize) -> i32, lparam: isize) -> i32;
+        fn GetWindowTextW(hwnd: isize, buf: *mut u16, n: i32) -> i32;
+        fn IsWindowVisible(hwnd: isize) -> i32;
+        fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+    }
+
+    let mut found: Option<isize> = None;
+
+    unsafe extern "system" fn cb(hwnd: isize, lparam: isize) -> i32 {
+        let found = &mut *(lparam as *mut Option<isize>);
+        let mut pid: u32 = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if pid != std::process::id() {
+            return 1;
+        }
+        if unsafe { IsWindowVisible(hwnd) } == 0 {
+            return 1;
+        }
+        let mut buf = [0u16; 512];
+        let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), 512) };
+        if len <= 0 {
+            return 1;
+        }
+        let title = String::from_utf16_lossy(&buf[..len as usize]);
+        if title != "GitG" {
+            return 1;
+        }
+        *found = Some(hwnd);
+        0
+    }
+
+    unsafe {
+        EnumWindows(cb, &mut found as *mut Option<isize> as isize);
+    }
+    found
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn probe_window_hwnd() -> Option<isize> {
+    None
+}
 /// 非 Windows 平台：探针没有可用的量法，返回 None。
 #[cfg(not(target_os = "windows"))]
 pub fn probe_window_rect() -> Option<(i32, i32, u32, u32)> {
@@ -2138,6 +2241,18 @@ impl GitGApp {
                 "[gitg] diag probe frame={} raw={:?}",
                 self.probe_frames, raw
             );
+        }
+        // 头 30 帧里 raw 从 None 变 Some 的那一帧 = 窗口刚被创建。
+        // 这一帧显式补一次居中（幂等补救，@rust 裁法）。
+        if raw.is_some() && self.probe_window_seen.is_none() && self.probe_frames <= 30 {
+            self.probe_window_seen = Some(());
+            if let Some(hwnd) = probe_window_hwnd() {
+                let ok = remedy_place_parked(hwnd);
+                eprintln!(
+                    "[gitg] diag remedy on window-created frame={} ok={ok}",
+                    self.probe_frames
+                );
+            }
         }
         let Some((x, y, w, h)) = raw else {
             return;
