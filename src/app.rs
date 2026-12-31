@@ -3,13 +3,13 @@ use std::time::{Duration, Instant};
 
 use cpui::{App, Appearance, Key, Shortcut, Theme, Ui};
 
-use crate::git::GitError;
 use crate::git::types::{
     CommitDetail, DiffArea, EntryKind, FileDiff, FileStat, GraphRow, HeadState, Job, JobState,
     PullStrategy, PushOptions, PushOutcome, RefKind, RepoMeta, RepoOpState, Snapshot, SyncOp,
     SyncProgress,
 };
 use crate::git::worker::{EventRx, OpKind, OpOutcome, RepoEvent, RepoHandle};
+use crate::git::{GitError, GitErrorKind};
 
 /// toast 保持可见的时长。
 pub const TOAST_DURATION: Duration = Duration::from_secs(3);
@@ -2957,6 +2957,14 @@ mod tests {
             clamp_default_size(900.0, 720.0, 1440.0, 600.0, 1.0),
             Some((900.0, 568.0))
         );
+    }
+
+    /// 探针的平台分支：非 Windows 一律 None。
+    /// 钉住这一点，否则 cfg 写反时探针会在 Windows 上静默而单测全绿。
+    #[test]
+    fn probe_window_rect_returns_none_off_windows() {
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(probe_window_rect(), None);
     }
 
     #[test]
