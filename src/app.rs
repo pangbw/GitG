@@ -1939,8 +1939,16 @@ impl GitGApp {
             return;
         };
         let (w, h) = ui.window_size();
-        // 现读，不复用自适应那步存下来的值：显示器中途换缩放比时存值会过期。
-        let scale_factor = ui.scale_factor();
+        // 除数必须是 **OS 上报的缩放比**（monitor.scale），不是 ui.scale_factor()：
+        // 自适应那一步已经 set_zoom 过，ui.scale_factor() 返回的是缩放后的有效值（2.00 -> 1.00），
+        // 而 window_size() 仍是放大过的像素，两者不同源，拿它换算等于没换算。
+        // monitor.scale 同样是现读，显示器中途换缩放比不会用到过期值。
+        let monitor_scale = monitor.scale;
+        let scale_factor = if monitor_scale.is_finite() && monitor_scale > 0.01 {
+            monitor_scale
+        } else {
+            ui.scale_factor()
+        };
         if let Some((nw, nh)) =
             clamp_default_size(w, h, monitor.work_area.w, monitor.work_area.h, scale_factor)
         {
