@@ -1928,13 +1928,16 @@ impl GitGApp {
             if let Some(z) = explicit {
                 self.applied_zoom = Some(z);
                 ui.set_zoom(z);
-            } else if let Some(auto) = auto_zoom_target(ui.scale_factor(), self.requested_zoom) {
-                // 隐式自适应：Windows 200% 这类环境下不补偿的话，UI 按 2× 排版而窗口
-                // 还是 1100×720，左栏会被挤出去。WSLg 侧 scale_factor=1.0 不触发。
+            } else {
+                // 隐式路径**无条件调一次 set_zoom**，包括不补偿的 1.0：实测
+                // set_window_size 自己不会让窗口落地，窗口是 set_zoom 的副作用 ——
+                // 不调它时按 pid 枚举只剩辅助窗口。值仍然是 auto_zoom_target 的结果，
+                // 现在恒为 1.0，所以内容不再被摊薄。
+                let auto = auto_zoom_target(ui.scale_factor(), self.requested_zoom).unwrap_or(1.0);
                 self.applied_zoom = Some(auto);
                 ui.set_zoom(auto);
                 eprintln!(
-                    "[gitg] auto zoom 1.00 -> {auto:.2} (scale_factor={:.2} source=none direction=compensate)",
+                    "[gitg] zoom no-op {auto:.2} (scale_factor={:.2} source=none) triggers window creation",
                     ui.scale_factor()
                 );
             }
