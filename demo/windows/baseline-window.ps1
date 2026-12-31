@@ -35,7 +35,7 @@ function Get-InPlaceHwnd([int]$ProcId) {
     }, [IntPtr]::Zero) | Out-Null
     return $script:hwd
 }
-function Classify([int]$ProcId) {
+function Classify([int]$ProcId, [double]$ScaleFactor) {
     $script:best = "NOWINDOW"
     $script:info = ""
     $script:placed_hwnd = [IntPtr]::Zero
@@ -61,8 +61,9 @@ function Classify([int]$ProcId) {
             $client = New-Object T20+RECT
             [void][T20]::GetClientRect($h, [ref]$client)
             $cw = $client.Right - $client.Left
-            # 尺寸收紧到设计师那条：2190..2210，不是 ±20%。
-            if ($cw -ge 2190 -and $cw -le 2210) {
+            # 尺寸相对 sf：宿主 200%->125% 后写死的 2190..2210 每轮判 MISSED。
+            $wantW = [int][math]::Round(1100 * $ScaleFactor)
+            if ([math]::Abs($cw - $wantW) -le 10) {
                 if ($script:best -ne "PARKED") { $script:best = "OK_SIZE" }
             } elseif ($script:best -eq "NOWINDOW") {
                 $script:best = "MISSED"
@@ -86,7 +87,13 @@ for ($i = 1; $i -le $Rounds; $i++) {
     $log = "C:\Users\27612\AppData\Local\Temp\gitgpatch\t20-$i.log"
     $p = Start-Process -FilePath $exe -ArgumentList @($demo) -PassThru -RedirectStandardError $log
     Start-Sleep -Seconds $WaitSeconds
-    $res = Classify $p.Id
+    # sf 从日志读：断言随 sf 相对计算。
+    $sf = 1.25
+    if (Test-Path $log) {
+        $hit = Select-String -Path $log -Pattern "scale_factor=" | Select-Object -First 1
+        if ($hit -and $hit.Line -match "scale_factor=([0-9.]+)") { $sf = [double]$Matches[1] }
+    }
+    $res = Classify $p.Id $sf
     $kind = $res[0]
     $hwd = $res[2]
     # 尺寸是必要条件、画面是充分条件：尺寸过关的轮次再跑画面断言。
@@ -107,7 +114,13 @@ for ($i = 1; $i -le $Rounds; $i++) {
         $gfx.ReleaseHdc($hdc2)
         $shot = Join-Path $env:TEMP ("t20-" + $i + ".png")
         $bmp.Save($shot, [System.Drawing.Imaging.ImageFormat]::Png)
-        $content = Test-Content $bmp
+        # 断言随 sf 相对计算：宿主从 200% 换到 125% 后写死的物理阈值每轮判 MISSED。
+        $sfLine = (Select-String -Path $log -Pattern "scale_factor=" | Select-Object -First 1)
+        $sf = 1.25
+        if ($sfLine) {
+            if ($sfLine.Line -match "scale_factor=([0-9.]+)") { $sf = [double]$Matches[1] }
+        }
+        $content = Test-Content -bmp $bmp -ScaleFactor $sf
         Add-Content -Path $script:outFile -Value ("      dbg content type={0} count={1}" -f $(if ($content) { $content.GetType().Name } else { "null" }), $(if ($content) { @($content).Count } else { -1 }))
         $kind = "$kind/" + $(if ($content) { $content[0] } else { "NO_CONTENT" })
         $res = @($kind, ($($res[1]) + " " + $(if ($content) { $content[1] } else { "content=null" })))
