@@ -24,20 +24,29 @@
   `git-daemon.exe` 存在于 Git for Windows 的 `ucrt64/libexec/git-core/`，但我这边起进程的
   冒烟测试会挂住，所以预览包里的演示脚本不依赖它。
 - `git://` 慢传输（10-sync-progress 那张图的来源）在 Windows 上还没重跑过。
-- **提交按钮禁用态没被 `theme.disabled_opacity` 驱动**：`77204e7` 把该值 0.5 提到 0.7，
-  但宿主重编后按钮区域像素**逐位不变**（`#2D518D` 仍是 32266 个）。原因在 CPUI 侧：
-  `button.rs` 整个文件不引用 `dimmed()` 也不读 `disabled_opacity`，只有 menu / checkbox /
-  accordion / tree / radio / switch / table / text_input / segmented 走那条路。
-  所以那一档提亮对按钮**无效**，只改善了上面那些控件。按钮要么等 CPUI 加按钮级开关，
-  要么不用 `.disabled()` 改由我们自己表达状态 —— 待裁。
-- **窗口落地在宿主上是抖的**：同一份 exe 反复启动，主窗口有时正常就位（`164,49 1113x756`）、
-  有时停在 `-32000,-32000 199x34` 这个停放位不动。启动日志两种情况完全一样
-  （`set window size 1100x720 logical …` + `window=1100x720 …`），所以**从日志分不出来**，
-  只能按窗口枚举判。**成功率按 20 轮工装口径**（`demo/windows/baseline-window.ps1`）：
-  `OK_SIZE 19/20`、`PARKED 1/20`、`NOWINDOW 0`、`MISSED 0`，即 95%。
-  早先那个「5 次成 2 次 / 40%」是量法不对（8 秒就枚举 + 脚本里 pid 变量没赋值），作废。
-  验收口径：**启动 → 等 12 秒 → 枚举窗口 → 不在位就重开，最多 5 轮**（重试门脚本
-  `demo/windows/acceptance-shot.ps1`）。截图前请重试启动，别据一次失败下结论。
+- **提交按钮禁用态文字色（`#D4D4D4`，`1412ca9` 已修）**：旧版走 CPUI `.disabled(true)`，
+  整棵子树按 `theme.disabled_opacity` 压暗，`primary` 的文字取 `accent_foreground`
+  （暗色主题纯黑），渲染出来是 `#162846` 压在 `#2D518D` 上，对比度约 1.9:1（AA 要 4.5）。
+  现在禁用态自绘同尺寸按钮面（高 `control_height`、圆角 `radius`、全宽居中）：底色仍取
+  主色按 `disabled_opacity` 叠面板面（暗色 = `#2D518D`，与旧版逐位一致），文字直写
+  `#D4D4D4`（对 `#2D518D` = 5.30:1）。启用态（`#3B82F6` 底 + 黑字）与开关/勾选色不受影响。
+  另记一笔：`apply_theme` 首帧 `set_themes(Theme::light(), Theme::dark())` 会把 `main.rs`
+  `tune_theme` 设的 `disabled_opacity` 重置回 0.5 —— 之前 0.7/0.9 的 A/B 逐位相同就是这个
+  原因，不是按钮不吃这个字段（待后续单独修）。
+- **窗口落地抖动（`07975a8` 补救）**：同一份 exe 反复启动，主窗口有时停在
+  `-32000,-32000 199x34` 停放位不动；探针钉住原因是「居中算完时窗口还没创建」。
+  补救：探针头 30 帧里 `raw` 从 None 变 Some 的那一帧补一次 `SetWindowPos` 居中
+  （幂等：只认刚出现那一帧，且只在 x < -1000 时动）。**40 轮正式口径**
+  （`demo/windows/baseline-window.ps1`，第二桌面，2027-01-01 05:00–05:10）：两发各 20 轮，
+  `OK_SIZE/OK_CONTENT 40/40`、`PARKED 0/40`、`NOWINDOW 0`、`MISSED 0`；每轮 `sep_x=350/350`、
+  截图非纯色（distinct≈1097、最大色占比 45%）。这 40 轮窗口一落地就位，`diag remedy ok=false`
+  （补救因此没被触发，幂等）。验收口径不变：**启动 → 等 12 秒 → 枚举窗口 → 不在位就重开，
+  最多 5 轮**（`demo/windows/acceptance-shot.ps1`）。
+- **测试工装（第二桌面）**：`baseline-window.ps1` 默认 `CreateDesktop` 建私有桌面 `GitGTest`、
+  `CreateProcess` 带 `STARTUPINFO.lpDesktop` 起 gitg，枚举一律走 `EnumDesktopWindows`
+  （`EnumWindows` 看不见别的桌面上的窗口），Owner 当前桌面零闪现、零焦点抢占。
+  跨桌面截图必须用 `PrintWindow(hwnd, hdc, 3)`（`PW_CLIENTONLY|PW_RENDERFULLCONTENT`），
+  `flag=1` 在非活动桌面上拿到的全是 `#000000`。`-ActiveDesktop` 回退到旧的活动桌面路径。
 - **窗口靠 `set_zoom` 的副作用落地**：`set_window_size` 自己不会创建窗口 —— 不调
   `set_zoom` 时按 pid 枚举只剩辅助窗口。所以隐式路径**无条件调一次 `set_zoom`**，
   值取 `auto_zoom_target` 的结果（现在恒 1.0，即不补偿）。
