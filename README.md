@@ -110,6 +110,7 @@ mise exec -- cargo clippy --all-targets
 ## 已知遗留 / 待办
 
 - 界面缩放：默认 1.0。WSLg 等把屏幕按整数 2× 上报、且合成器只给 1100×720 可见窗的环境下，请显式传 `--zoom 0.5` 或设环境变量 `GITG_ZOOM=0.5`（取值限 0.25..=2.0，非法值忽略并 warning；命令行优先于环境变量；只调用一次 set_zoom，幂等；宿主 exe 不设即 1.0）。启动日志会打印 [gitg] window=… scale_factor=… display_scale=… zoom=… applied_zoom=… source=flag/env/default monitor=…。 窗口初始尺寸可用 `--size WxH` 或环境变量 `GITG_SIZE` 指定（WSLg X11 装饰约占 38+59 像素，预览时用 1138×779 可得到 1100×720 客户区）。
+- 字体：默认用编进二进制的 Inter + NotoSansSC（`src/fonts.rs`，解析顺序 内嵌 → exe 同级 `assets/fonts/` → 系统无衬线）。启动日志固定打印来源：`[gitg] font load ok path=… source=embedded|exe_dir|font_dir`、失败 `[gitg] font load failed path=… err=…` 加 `[gitg] font fallback=… -> 系统无衬线字体`，任何一步失败都不 panic。验收回退分支用 `GITG_FONT_DIR`：只在启动时读一次，设了就跳过内嵌，目录里没有该字体时走系统回退，路径不是目录时打 warning 回退内嵌。例：`GITG_FONT_DIR=/tmp/empty-gitg-fonts` → `[gitg] font_dir=/tmp/empty-gitg-fonts` / `[gitg] font fallback=NotoSansSC-Regular.ttf -> 系统无衬线字体`；`GITG_FONT_DIR=Z:/not/a/dir` → `[gitg] font_dir warning Z:/not/a/dir 不是目录 -> 回退内嵌字体`。
 - 符号字形（▷ / ◐ 等）目前是碰字体里存在的码位，后续应改为 cpui 图标组件；
 
 ## 目录结构

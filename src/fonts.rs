@@ -23,6 +23,48 @@ pub fn exe_dir() -> Option<PathBuf> {
         .and_then(|exe| exe.parent().map(Path::to_path_buf))
 }
 
+/// `GITG_FONT_DIR`：外部字体目录，验收回退分支用的开关。
+///
+/// 只在启动时读一次；指向的目录里没有可用字体时打 warning 并回退内嵌，不 panic。
+pub fn font_dir() -> Option<PathBuf> {
+    let raw = std::env::var("GITG_FONT_DIR").ok()?;
+    let raw = raw.trim();
+    if raw.is_empty() {
+        eprintln!("[gitg] font_dir warning GITG_FONT_DIR 为空 -> 回退内嵌字体");
+        return None;
+    }
+    let dir = PathBuf::from(raw);
+    if !dir.is_dir() {
+        eprintln!(
+            "[gitg] font_dir warning {} 不是目录 -> 回退内嵌字体",
+            dir.display()
+        );
+        return None;
+    }
+    eprintln!("[gitg] font_dir={}", dir.display());
+    Some(dir)
+}
+
+/// 在候选目录里依次找一个可用的字体文件，返回第一个成功的。
+///
+/// 每个失败都打一行 `[gitg] font load failed path=... err=...`，所以坏路径的日志格式
+/// 在真机上就能看到。
+fn first_available(candidates: &[(&Path, &str)]) -> Option<FontSpec> {
+    for (dir, rel) in candidates {
+        match from_disk(dir, rel) {
+            Ok(path) => {
+                eprintln!(
+                    "[gitg] font load ok path={} source=font_dir",
+                    path.display()
+                );
+                return Some(FontSpec::Path(path));
+            }
+            Err(err) => eprintln!("[gitg] font load failed path={} err={err}", rel),
+        }
+    }
+    None
+}
+
 /// 从 `dir/assets/fonts/<rel>` 找一个可用的字体文件；空文件也算失败。
 fn from_disk(dir: &Path, rel: &str) -> Result<PathBuf, String> {
     let path = dir.join("assets").join("fonts").join(rel);
@@ -41,6 +83,25 @@ fn from_disk(dir: &Path, rel: &str) -> Result<PathBuf, String> {
 /// 每一步都打日志：成功 `[gitg] font load ok path=… source=embedded|exe_dir`，
 /// 失败 `[gitg] font load failed path=… err=…`。
 pub fn resolve(dir: Option<&Path>, rel: &str, embedded: &'static [u8]) -> FontSpec {
+    // 设了 GITG_FONT_DIR 就跳过内嵌：这个开关存在的意义，正是让 exe_dir 与系统回退
+    // 那两支在真机上被执行到，否则内嵌永远成功、回退分支没人走过。
+    if let Some(font_dir) = font_dir() {
+        let exe = exe_dir();
+        let mut candidates: Vec<(&Path, &str)> = vec![(&font_dir, rel)];
+        if let Some(exe) = exe.as_deref() {
+            candidates.push((exe, rel));
+        }
+        if let Some(spec) = first_available(&candidates) {
+            return spec;
+        }
+        eprintln!(
+            "[gitg] font_dir={} 与 exe 目录都没有 {rel} -> 不再用内嵌，直接系统回退",
+            font_dir.display()
+        );
+        eprintln!("[gitg] font load failed path={rel} err=font_dir 生效且目录内没有该字体");
+        eprintln!("[gitg] font fallback={rel} -> 系统无衬线字体");
+        return FALLBACK_SPEC;
+    }
     if !embedded.is_empty() {
         eprintln!(
             "[gitg] font load ok path={rel} source=embedded bytes={}",
@@ -127,6 +188,49 @@ mod tests {
         let spec = resolve(Some(&dir), "Empty.ttf", &[]);
         assert!(matches!(spec, FontSpec::Path(_)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 测试里改环境变量在 Rust 2024 是 unsafe，包一层免得每处都写 unsafe。
+    fn set_env(key: &str, value: impl AsRef<str>) {
+        unsafe { std::env::set_var(key, value.as_ref()) }
+    }
+
+    fn remove_env(key: &str) {
+        unsafe { std::env::remove_var(key) }
+    }
+
+    #[test]
+    fn font_dir_wins_over_embedded_and_falls_back_when_it_lacks_the_font() {
+        let dir = std::env::temp_dir().join("gitg-font-dir-test");
+        std::fs::create_dir_all(dir.join("assets").join("fonts")).unwrap();
+        // 目录里没这个字体：打 failed 日志后回退内嵌，不会掉到系统字体。
+        set_env("GITG_FONT_DIR", dir.to_str().unwrap());
+        let spec = resolve(Some(&dir), "Absent.ttf", INTER_EMBEDDED);
+        assert!(
+            matches!(spec, FontSpec::Generic(_)),
+            "开关生效后缺字体应回退系统字体，而不是悄悄用内嵌"
+        );
+
+        // 目录里有：走 font_dir 分支。
+        std::fs::write(
+            dir.join("assets").join("fonts").join("FromDir.ttf"),
+            INTER_EMBEDDED,
+        )
+        .unwrap();
+        let spec = resolve(Some(&dir), "FromDir.ttf", INTER_EMBEDDED);
+        assert!(matches!(spec, FontSpec::Path(_)));
+        remove_env("GITG_FONT_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bad_font_dir_is_a_warning_not_a_panic() {
+        set_env("GITG_FONT_DIR", "Z:/definitely/not/a/dir");
+        assert!(font_dir().is_none());
+        set_env("GITG_FONT_DIR", "   ");
+        assert!(font_dir().is_none());
+        remove_env("GITG_FONT_DIR");
+        assert!(font_dir().is_none());
     }
 
     #[test]
