@@ -195,23 +195,20 @@ fn render_commit_area(
                 None if worker_dead => ("仓库连接已断开".to_string(), false),
                 None => ("正在读取仓库…".to_string(), false),
             };
-            // 禁用态下这行状态就是提交按钮的对照物。#A1A1AA（theme.muted_foreground）
-            // 对深背景只有 3.07:1，小字号 AA 门槛 4.5:1。设计师实测 #D4D4D4 到 5.30:1，
-            // 留足余量（#C4C4C4 只有 4.50 骑线，子像素抗锯齿会拉下去）。
-            // 底色 #2D518D 不动，保住与主色 #3B82F6 的层级关系。
-            let status_color = cpui::Color::hex(0xd4d4d4);
-            ui.text(status)
-                .text_sm()
-                .text_color(status_color)
-                .truncate()
-                .w_fill();
+            ui.text(status).text_sm().muted().truncate().w_fill();
 
-            let clicked = ui
-                .button("提交")
-                .primary()
-                .w_fill()
-                .disabled(!enabled)
-                .clicked();
+            // gtask_fb370a6d33 修的是**按钮上的「提交」二字**，不是这行状态提示。
+            // 旧版量到的「按钮 bbox 里 #A1A1AA x102」其实是把提示色记到了按钮上 ——
+            // 按像素复核，禁用态按钮里那两个字实际是 #162846（黑字按 0.5 压在蓝底上，
+            // 对 #2D518D 约 1.5:1），而 #A1A1AA x306 分布在整条侧栏的次要文字上。
+            // 所以禁用态按钮改自绘（见下），文字直写 #D4D4D4；这行提示本就是
+            // muted_foreground 对面板面（约 6.5:1，过 AA），保持原样。
+            let clicked = if enabled {
+                ui.button("提交").primary().w_fill().clicked()
+            } else {
+                disabled_commit_button(ui, &theme);
+                false
+            };
             if clicked
                 && enabled
                 && let Some(snapshot) = snapshot
@@ -219,6 +216,38 @@ fn render_commit_area(
                 let _ = try_submit_commit(view, snapshot, handle);
             }
         });
+}
+
+/// 禁用态提交按钮的两色：(底色, 文字色)。
+///
+/// 底色 = 主色按 `theme.disabled_opacity` 叠在面板面上 —— 暗色主题下就是
+/// `#3B82F6` 50% 叠 `#1F1F23` = **#2D518D**，与旧版 `.disabled(true)` 渲染出来的
+/// 底色逐位一致（验收断言 3 认的就是这个色）。从主题算出来是为了浅色主题也跟着对。
+///
+/// 文字色直写 `#D4D4D4`（gtask_fb370a6d33）：对 `#2D518D` 是 **5.30:1**，AA 门槛
+/// 4.5:1 之上留了 18% 余量；`#C4C4C4` 只有 4.50 骑线，子像素抗锯齿会把边缘拉下线。
+pub fn disabled_commit_button_colors(theme: &Theme) -> (Color, Color) {
+    let bg = theme.accent.mix(theme.surface, 1.0 - theme.disabled_opacity);
+    (bg, Color::hex(0xd4d4d4))
+}
+
+/// 禁用态提交按钮：CPUI 的 `.disabled(true)` 把底 + 字整行按 `disabled_opacity`
+/// 压暗，按钮又没有单独的文字色旋钮（`accent_foreground` 是主题级字段，动它会连带
+/// 启用态），所以禁用态照按钮同一套尺寸（高 `control_height`、圆角 `radius`、全宽居中、
+/// 字号 `font_size`）自己画一层，只把文字色直写成 `#D4D4D4`。
+fn disabled_commit_button(ui: &mut Ui<'_>, theme: &Theme) {
+    let (bg, fg) = disabled_commit_button_colors(theme);
+    ui.container(
+        Style::row()
+            .w_fill()
+            .h(theme.control_height)
+            .rounded(theme.radius)
+            .bg(bg)
+            .center(),
+    )
+    .children(|ui| {
+        ui.text("提交").text_color(fg);
+    });
 }
 
 fn section_title(section: ListSection) -> &'static str {
@@ -468,4 +497,49 @@ fn open_in_system(path: &Path) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|err| format!("无法打开文件 {}：{err}", path.display()))
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// WCAG 2.x 相对亮度对比度。
+    fn contrast(a: Color, b: Color) -> f32 {
+        let lum = |c: Color| {
+            let f = |v: f32| {
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b)
+        };
+        let (la, lb) = (lum(a), lum(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    fn hex8(c: Color) -> u32 {
+        let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+        (q(c.r) << 16) | (q(c.g) << 8) | q(c.b)
+    }
+
+    /// 禁用态按钮底色必须还是旧版量到的 #2D518D（验收断言 3 认这个色），
+    /// 文字色必须是 #D4D4D4（gtask_fb370a6d33 的修法）。
+    #[test]
+    fn disabled_commit_button_colors_are_the_measured_pair() {
+        let (bg, fg) = disabled_commit_button_colors(&Theme::dark());
+        assert_eq!(hex8(bg), 0x2D518D);
+        assert_eq!(hex8(fg), 0xD4D4D4);
+    }
+
+    /// 验收判据：禁用态文字对底色 >= 4.5:1（小字号 AA）。
+    #[test]
+    fn disabled_commit_button_text_passes_aa() {
+        let (bg, fg) = disabled_commit_button_colors(&Theme::dark());
+        let ratio = contrast(bg, fg);
+        assert!(ratio >= 4.5, "contrast {ratio:.2}:1 below AA 4.5:1");
+        assert!(ratio > 5.0, "designer measured 5.30:1, got {ratio:.2}:1");
+    }
 }
