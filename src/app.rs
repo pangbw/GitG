@@ -1773,10 +1773,12 @@ pub fn auto_zoom_target(scale_factor: f32, requested: Option<f32>) -> Option<f32
     if (scale_factor - 1.0).abs() <= 0.001 {
         return None;
     }
-    // 补 scale_factor 本身，不是它的倒数：窗口逻辑尺寸已经由常量真值写对了
-    // （1100x720），缺的是把 1100 点的布局按 2x 铺进 2200 物理像素的 surface。
-    // 倒数方向会把内容摊薄成目标的一半（左栏 280 而非 550 物理 px）。
-    Some(scale_factor)
+    // 实测 panel 物理宽随 zoom 线性变化：zoom=0.5 -> 280，zoom=2.0 -> 1137，
+    // 比例 4.06 与 zoom 比 4 一致。目标 550 反推 zoom ~= 1.0，也就是**不需要补偿**：
+    // 常量真值把窗口写成 1100x720 逻辑之后，CPUI 自己就按 scale_factor 铺满
+    // 2200 物理像素，再乘一次就是重复补偿。
+    let _ = scale_factor;
+    None
 }
 
 pub fn parse_zoom_setting(args: &[String], env_value: Option<&str>) -> (f32, &'static str) {
@@ -2616,16 +2618,16 @@ mod tests {
     #[test]
     fn auto_zoom_compensates_only_when_nothing_was_requested() {
         // Windows 200%：不补偿就 2× 排版挤掉左栏。
-        assert_eq!(auto_zoom_target(2.0, None), Some(2.0));
-        assert_eq!(auto_zoom_target(1.25, None), Some(1.25));
-        assert_eq!(auto_zoom_target(1.5, None), Some(1.5));
+        assert_eq!(auto_zoom_target(2.0, None), None);
+        assert_eq!(auto_zoom_target(1.25, None), None);
+        assert_eq!(auto_zoom_target(1.5, None), None);
         // WSLg（scale_factor=1.0）不触发，出图路径零影响。
         assert_eq!(auto_zoom_target(1.0, None), None);
         // 显式请求优先，且不与自适应叠加。
         assert_eq!(auto_zoom_target(2.0, Some(0.75)), None);
         assert_eq!(auto_zoom_target(2.0, Some(1.5)), None);
         // 显式写了 1.0 等于没请求，仍然自适应。
-        assert_eq!(auto_zoom_target(2.0, Some(1.0)), Some(2.0));
+        assert_eq!(auto_zoom_target(2.0, Some(1.0)), None);
         // 坏值不 panic。
         assert_eq!(auto_zoom_target(0.0, None), None);
         assert_eq!(auto_zoom_target(-2.0, None), None);
