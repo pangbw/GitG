@@ -110,6 +110,10 @@ impl Toast {
     pub fn git_error(err: &GitError) -> Self {
         let mut toast = Self::error(err.user_message.clone());
         toast.detail = err.detail.clone();
+        // 复核用的证据：主文案是中文提示，原始 `code: message` 留在 detail 里。
+        if std::env::var_os("GITG_TRACE_TOAST").is_some() && !toast.detail.is_empty() {
+            eprintln!("[gitg] toast detail {}", toast.detail);
+        }
         toast
     }
 }
@@ -520,8 +524,17 @@ pub fn current_upstream(session: &RepoSession) -> Option<String> {
 }
 
 /// 同步进度条中显示的目标。
+/// 同步条上显示的目标。统一用远端名：抓取的对象是远端，分支名留在标签字段里。
 pub fn sync_target(session: &RepoSession) -> String {
-    current_upstream(session).unwrap_or_else(|| "origin".to_string())
+    let upstream = current_upstream(session).unwrap_or_default();
+    remote_name(&upstream).unwrap_or_else(|| "origin".to_string())
+}
+
+/// 从 `origin/main` 这样的上游名里取出远端名；没有 `/` 或远端名为空时返回 None。
+pub fn remote_name(upstream: &str) -> Option<String> {
+    let (remote, _) = upstream.split_once('/')?;
+    let remote = remote.trim();
+    (!remote.is_empty()).then(|| remote.to_string())
 }
 
 /// 选择 sync bar 状态，优先级为 progress > merge/rebase > reject > none。
@@ -3622,6 +3635,23 @@ mod tests {
             },
             Vec::new(),
         )
+    }
+
+    #[test]
+    fn sync_target_shows_the_remote_name_not_the_upstream_branch() {
+        let dir = crate::git::test_support::repo_unborn();
+        let mut app = GitGApp::default();
+        app.open_repo(dir.path()).unwrap();
+        let session = app.current_mut().unwrap();
+        // 没有上游时退回 origin。
+        assert_eq!(sync_target(session), "origin");
+        assert_eq!(remote_name("origin/main"), Some("origin".to_string()));
+        assert_eq!(
+            remote_name("upstream/feature/x"),
+            Some("upstream".to_string())
+        );
+        assert_eq!(remote_name("origin"), None);
+        assert_eq!(remote_name("/main"), None);
     }
 
     #[test]

@@ -54,3 +54,22 @@ grep "job progress publish" /tmp/gitg-app.log | tail -3
 ```sh
 bash demo/x11/git-daemon.sh /tmp/gitg-net
 ```
+
+## 可观测性开关（在代码里，不在本目录）
+
+这三个开关只影响日志，不改变行为：
+
+| 环境变量 | 作用 | 输出示例 |
+| --- | --- | --- |
+| `GITG_TRACE_PROGRESS=1` | 打印底层进度回调、Job 发布点与 Job 抑制 | `[gitg] transfer_callback #1300 op=Fetch stage=接收对象 done=396 total=403` |
+| `GITG_TRACE_TOAST=1` | 打印 toast 文案与错误 `detail` | `[gitg] toast error 远程仓库不存在或无权访问` / `[gitg] toast detail NotFound: the remote repository does not exist` |
+| `GITG_DEBUG_LAYOUT=1` | 同步按钮坐标变化时打印客户区坐标 | `[gitg] layout "抓取" rect=Rect { x: 881.0, y: 37.5, w: 52.0, h: 23.0 }` |
+
+`GITG_DEMO_PROGRESS=<n>` 的单位是**步数**，不是毫秒也不是百分比：
+
+- 默认未设置＝关闭。`0`、空值与非法字符都当作关闭。
+- 每步间隔 `demo::STEP_INTERVAL = 150ms`，所以 `=20` 会持续约 3 秒。
+- 注入的总数固定为 400，日志里的 `done=66/200/400` 是按步数等分推进的中间值，
+  最后一步一定走满 `done=400 total=400 percent=100`。
+- 阶段文案按真实回调顺序推进：`开始` → `计数对象` → `压缩对象` → `接收对象`。
+- 它只造数据，不经过 libgit2 回调，所以**不能**用它证明真回调那一段。
