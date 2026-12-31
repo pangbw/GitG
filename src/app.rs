@@ -1800,10 +1800,19 @@ pub fn probe_window_rect() -> Option<(i32, i32, u32, u32)> {
     type EnumWindowsProc = unsafe extern "system" fn(isize, isize) -> i32;
 
     let mut found: Option<(i32, i32, u32, u32)> = None;
-    let me = std::process::id();
+    let me: u32 = std::process::id();
+
+    // cb 必须是真正的 fn 指针：闭包捕获不了 me，所以 me 跟 found 一起打包走 lparam。
+    #[repr(C)]
+    struct ProbeArg {
+        found: *mut Option<(i32, i32, u32, u32)>,
+        pid: u32,
+    }
 
     unsafe extern "system" fn cb(hwnd: isize, lparam: isize) -> i32 {
-        let found = &mut *(lparam as *mut Option<(i32, i32, u32, u32)>);
+        let arg = &*(lparam as *const ProbeArg);
+        let found = &mut *arg.found;
+        let me = arg.pid;
         let mut pid: u32 = 0;
         unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
         if pid != me {
@@ -1835,12 +1844,13 @@ pub fn probe_window_rect() -> Option<(i32, i32, u32, u32)> {
         0
     }
 
-    unsafe {
-        EnumWindows(
-            Some(cb),
-            &mut found as *mut Option<(i32, i32, u32, u32)> as isize,
-        )
+    let arg = ProbeArg {
+        found: &mut found as *mut Option<(i32, i32, u32, u32)>,
+        pid: me,
     };
+    unsafe {
+        EnumWindows(cb, (&raw const arg) as isize);
+    }
     found
 }
 
