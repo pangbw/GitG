@@ -998,11 +998,15 @@ pub struct GitGApp {
     pub size_clamped: bool,
     /// 实际交给 set_zoom 的值，仅用于启动日志区分显式与自适应。
     pub applied_zoom: Option<f32>,
+    /// T20 诊断：zoom 下发时刻（+ms）与首次拿到 window_monitor 的时刻（+ms）。
+    pub diag_zoom_at_ms: Option<u64>,
+    pub diag_monitor_at_ms: Option<u64>,
 }
 
 impl GitGApp {
     /// 打开作为第一个 CLI 参数传入的仓库（如果有）。
     pub fn from_args() -> Self {
+        boot_ms();
         let recent_path = crate::recent::recent_file_path();
         let mut app = Self {
             recent: crate::recent::load_recent(&recent_path),
@@ -1758,6 +1762,16 @@ pub fn window_size_request(requested: Option<(f32, f32)>) -> ((f32, f32), bool) 
     }
 }
 
+/// 进程启动以来的毫秒数。T20 诊断用：竞态的两个时间点（monitor 就绪 / zoom 下发）
+/// 都要相对同一个基准才能比。
+pub fn boot_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
 /// 本次启动会向 `set_zoom` 下发哪几个值（按顺序）。
 ///
 /// 抽出来是为了让「隐式分支**恰好一次** `set_zoom(1.0)`」这条契约能被单测钉住 ——
@@ -1944,6 +1958,13 @@ impl GitGApp {
             let z = zoom_calls(self.requested_zoom, ui.scale_factor())[0];
             self.applied_zoom = Some(z);
             ui.set_zoom(z);
+            // T20 诊断：窗口落地依赖这次调用，记下时刻才能和 monitor 就绪时刻对比。
+            self.diag_zoom_at_ms = Some(boot_ms());
+            eprintln!(
+                "[gitg] diag zoom applied +{}ms value={z:.2} scale_factor={:.2}",
+                self.diag_zoom_at_ms.unwrap(),
+                ui.scale_factor()
+            );
         }
         if !self.size_applied {
             self.size_applied = true;
@@ -1996,6 +2017,15 @@ impl GitGApp {
         let zoom = ui.zoom().max(0.01);
         let display_scale = scale_factor / zoom;
         let monitor = ui.window_monitor();
+        // T20 诊断：第一次拿到 monitor 的时刻。只打一次，避免刷屏。
+        if monitor.is_some() && self.diag_monitor_at_ms.is_none() {
+            self.diag_monitor_at_ms = Some(boot_ms());
+            eprintln!(
+                "[gitg] diag monitor ready +{}ms (zoom applied at {:?})",
+                self.diag_monitor_at_ms.unwrap(),
+                self.diag_zoom_at_ms
+            );
+        }
         let mon_key = monitor.map(|m| {
             (
                 m.work_area.w.round() as i32,
