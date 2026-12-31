@@ -49,17 +49,17 @@ pub fn font_dir() -> Option<PathBuf> {
 ///
 /// 每个失败都打一行 `[gitg] font load failed path=... err=...`，所以坏路径的日志格式
 /// 在真机上就能看到。
-fn first_available(candidates: &[(&Path, &str)]) -> Option<FontSpec> {
-    for (dir, rel) in candidates {
+fn first_available(candidates: &[(&Path, &str, &str)]) -> Option<FontSpec> {
+    for (dir, rel, source) in candidates {
         match from_disk(dir, rel) {
             Ok(path) => {
                 eprintln!(
-                    "[gitg] font load ok path={} source=font_dir",
+                    "[gitg] font load ok path={} source={source}",
                     path.display()
                 );
-                return Some(FontSpec::Path(path));
+                return Some(FontSpec::Path(path.to_path_buf()));
             }
-            Err(err) => eprintln!("[gitg] font load failed path={} err={err}", rel),
+            Err(err) => eprintln!("[gitg] font load failed path={rel} err={err}"),
         }
     }
     None
@@ -87,9 +87,9 @@ pub fn resolve(dir: Option<&Path>, rel: &str, embedded: &'static [u8]) -> FontSp
     // 那两支在真机上被执行到，否则内嵌永远成功、回退分支没人走过。
     if let Some(font_dir) = font_dir() {
         let exe = exe_dir();
-        let mut candidates: Vec<(&Path, &str)> = vec![(&font_dir, rel)];
+        let mut candidates: Vec<(&Path, &str, &str)> = vec![(&font_dir, rel, "font_dir")];
         if let Some(exe) = exe.as_deref() {
-            candidates.push((exe, rel));
+            candidates.push((exe, rel, "exe_dir"));
         }
         if let Some(spec) = first_available(&candidates) {
             return spec;

@@ -1742,6 +1742,11 @@ pub fn validate_zoom(raw: &str) -> Option<f32> {
 
 /// 解析界面缩放：命令行 --zoom <f> 优先于环境变量 GITG_ZOOM，都没有返回 (1.0, "default")。
 /// 取值必须落在 0.25..=2.0，非法值（越界、NaN、inf、非数字）忽略并 warning，回落到下一来源。
+/// 默认窗口的逻辑尺寸常量。**真值来源是常量，不是 `window_size()` 反算** ——
+/// 窗口没落地时 `window_size()` 的读数是垃圾（同一函数一帧读到 2200×1440、
+/// 另一帧读到 1100×720），拿它除 scale_factor 等于拿垃圾喂窗口。
+pub const DEFAULT_LOGICAL: (f32, f32) = (1100.0, 720.0);
+
 /// 隐式自适应的缩放目标：未显式请求且 `scale_factor != 1.0` 时补偿 `1/scale_factor`，
 /// 否则 None（不发 set_zoom）。显式请求永远走显式分支，不参与这里的计算。
 ///
@@ -1920,13 +1925,14 @@ impl GitGApp {
         }
         if !self.size_applied {
             self.size_applied = true;
-            if let Some((w, h)) = self.requested_size {
-                ui.set_window_size(w, h);
-                eprintln!(
-                    "[gitg] requested_size={w:.0}x{h:.0} source={} -> set_window_size applied",
-                    self.size_source.unwrap_or("default")
-                );
-            }
+            // 显式请求用请求值，隐式用常量真值，两条路合流成同一次无条件写。
+            let (w, h) = self.requested_size.unwrap_or(DEFAULT_LOGICAL);
+            let source = self.size_source.unwrap_or("default");
+            ui.set_window_size(w, h);
+            eprintln!(
+                "[gitg] set window size {w:.0}x{h:.0} logical source={source} constant={} clamp_after=true",
+                self.requested_size.is_none()
+            );
         }
     }
 
