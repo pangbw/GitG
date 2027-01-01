@@ -1,27 +1,9 @@
 use super::*;
+use crate::git::test_support::{commit_all, init_repo, write_file};
 use crate::git::worker::{OpKind, OpOutcome, RepoEvent, spawn_repo_worker};
 use git2::{IndexAddOption, MergeOptions, Signature};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
-
-fn init_repo() -> (TempDir, Repository) {
-    let dir = tempfile::tempdir().unwrap();
-    let repo = Repository::init(dir.path()).unwrap();
-    {
-        let mut config = repo.config().unwrap();
-        config.set_str("user.name", "Test").unwrap();
-        config.set_str("user.email", "test@example.com").unwrap();
-    }
-    (dir, repo)
-}
-
-fn write_file(root: &Path, rel: &str, content: &str) {
-    let path = root.join(rel);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).unwrap();
-    }
-    fs::write(path, content).unwrap();
-}
 
 /// 读回文件并统一换行符为 LF（G：Windows 上 git checkout / merge 会按
 /// `core.autocrlf=true` 把 LF 写成 CRLF，测试断言先归一再比，
@@ -30,33 +12,6 @@ fn read_file_lf(path: PathBuf) -> String {
     fs::read_to_string(path)
         .unwrap()
         .replace("\r\n", "\n")
-}
-
-fn commit_all(repo: &Repository, message: &str) -> Oid {
-    let mut index = repo.index().unwrap();
-    index
-        .add_all(["*"].iter(), IndexAddOption::DEFAULT, None)
-        .unwrap();
-    index.write().unwrap();
-    let tree_id = index.write_tree().unwrap();
-    let tree = repo.find_tree(tree_id).unwrap();
-    let signature = Signature::now("Test", "test@example.com").unwrap();
-    let parents: Vec<git2::Commit<'_>> = repo
-        .head()
-        .ok()
-        .and_then(|head| head.peel_to_commit().ok())
-        .into_iter()
-        .collect();
-    let parent_refs: Vec<&git2::Commit<'_>> = parents.iter().collect();
-    repo.commit(
-        Some("HEAD"),
-        &signature,
-        &signature,
-        message,
-        &tree,
-        &parent_refs,
-    )
-    .unwrap()
 }
 
 fn find_entry<'a>(snapshot: &'a Snapshot, path: &str) -> &'a FileStatus {
@@ -358,8 +313,27 @@ fn error_mapping_table_covers_every_kind_with_readable_chinese() {
                 ErrorClass::Http,
                 "unexpected http status code: 403",
             ),
+            // 403 文案中性化：认证或权限被拒，不再一律「认证失败」。
             GitErrorKind::Auth,
-            "认证失败",
+            "认证或权限被拒",
+        ),
+        (
+            git2::Error::new(
+                ErrorCode::GenericError,
+                ErrorClass::Http,
+                "unexpected http status code: 407",
+            ),
+            GitErrorKind::Auth,
+            "代理需要认证",
+        ),
+        (
+            git2::Error::new(
+                ErrorCode::GenericError,
+                ErrorClass::Ssh,
+                "host key verification failed",
+            ),
+            GitErrorKind::Network,
+            "主机密钥",
         ),
         (
             git2::Error::new(
@@ -2899,4 +2873,507 @@ fn push_branch_non_fast_forward_is_rejected() {
         bare.find_reference("refs/heads/feat").unwrap().target(),
         Some(a_oid)
     );
+}
+
+// ---------------------------------------------------------------------------
+// P3 引擎语义：cherry-pick/revert 与变基的继续/中止、pull 远端解析、
+// force-with-lease 首推、错误映射与 diff3 冲突段等。
+// ---------------------------------------------------------------------------
+
+/// 与 `commit_all` 相同，但 author/committer 用指定签名。
+fn commit_all_as(repo: &Repository, signature: &Signature, message: &str) -> Oid {
+    let mut index = repo.index().unwrap();
+    index
+        .add_all(["*"].iter(), IndexAddOption::DEFAULT, None)
+        .unwrap();
+    index.write().unwrap();
+    let tree_id = index.write_tree().unwrap();
+    let tree = repo.find_tree(tree_id).unwrap();
+    let parents: Vec<git2::Commit<'_>> = repo
+        .head()
+        .ok()
+        .and_then(|head| head.peel_to_commit().ok())
+        .into_iter()
+        .collect();
+    let parent_refs: Vec<&git2::Commit<'_>> = parents.iter().collect();
+    repo.commit(Some("HEAD"), signature, signature, message, &tree, &parent_refs)
+        .unwrap()
+}
+
+/// 造「cherry-pick/revert 遇到冲突」的真实现场：从 base 分叉后在 pick 分支
+/// 上提交，回到主分支提交，再用 `repo.merge`（merge-base 即 base）模拟 git
+/// 内部做的三方合并，得到冲突状态（索引 unmerged + 工作区标记），最后手写
+/// CHERRY_PICK_HEAD 或 REVERT_HEAD + MERGE_MSG（git 对 pick/revert 不写
+/// MERGE_HEAD）。返回（临时目录、仓库、被 pick/revert 提交的 oid、冲突前
+/// 主分支 HEAD）。
+fn pick_conflict_fixture(
+    head_file: &str,
+) -> (TempDir, Repository, Oid /*picked*/, Oid /*main head*/) {
+    let (dir, repo) = init_repo();
+    write_file(dir.path(), "conflict.txt", "original\n");
+    let base = commit_all(&repo, "base");
+    let main_branch = repo.head().unwrap().shorthand().unwrap().to_string();
+    repo.branch("pickme", &repo.find_commit(base).unwrap(), false)
+        .unwrap();
+    repo.set_head("refs/heads/pickme").unwrap();
+    let mut checkout = git2::build::CheckoutBuilder::new();
+    checkout.force();
+    repo.checkout_head(Some(&mut checkout)).unwrap();
+    write_file(dir.path(), "conflict.txt", "theirs\n");
+    // pick 提交用不同的作者名，便于断言「继续时保留原作者」。
+    let pick_author = Signature::now("Pick Author", "pick@example.com").unwrap();
+    let picked = commit_all_as(&repo, &pick_author, "pick me");
+
+    repo.set_head(&format!("refs/heads/{main_branch}"))
+        .unwrap();
+    let mut checkout = git2::build::CheckoutBuilder::new();
+    checkout.force();
+    repo.checkout_head(Some(&mut checkout)).unwrap();
+    write_file(dir.path(), "conflict.txt", "ours\n");
+    let main_head = commit_all(&repo, "ours");
+
+    {
+        let annotated = repo.find_annotated_commit(picked).unwrap();
+        repo.merge(&[&annotated], None, None).unwrap();
+    }
+    fs::remove_file(repo.path().join("MERGE_HEAD")).unwrap();
+    fs::write(repo.path().join(head_file), format!("{picked}\n")).unwrap();
+    let message = if head_file == "REVERT_HEAD" {
+        format!("Revert \"pick me\"\n\nThis reverts commit {picked}.\n")
+    } else {
+        format!("pick me\n\n(cherry picked from commit {picked})\n")
+    };
+    fs::write(repo.path().join("MERGE_MSG"), message).unwrap();
+    (dir, repo, picked, main_head)
+}
+
+#[test]
+fn cherry_pick_continue_completes_commit_and_preserves_author() {
+    let (dir, repo, _picked, main_head) = pick_conflict_fixture("CHERRY_PICK_HEAD");
+    let mut engine = Git2Engine::open(dir.path()).unwrap();
+    assert!(matches!(
+        engine.op_state().unwrap(),
+        RepoOpState::CherryPick { .. }
+    ));
+
+    // 冲突未全解决：报清晰的冲突错误。
+    let err = engine.continue_op().unwrap_err();
+    assert_eq!(err.kind, GitErrorKind::Conflict);
+
+    // 解决冲突后继续：父提交是 pick 前的 HEAD，作者/邮箱保留 pick 提交的，
+    // 消息取自 MERGE_MSG。
+    write_file(dir.path(), "conflict.txt", "resolved\n");
+    engine.stage(Path::new("conflict.txt")).unwrap();
+    engine.continue_op().unwrap();
+    assert_eq!(engine.op_state().unwrap(), RepoOpState::None);
+    let rows = engine.graph(5, 0).unwrap().commits;
+    assert_eq!(rows[0].parents, vec![main_head.to_string()]);
+    let detail = engine.commit_detail(&rows[0].hash).unwrap();
+    assert_eq!(detail.author, "Pick Author");
+    assert_eq!(detail.email, "pick@example.com");
+    assert_eq!(detail.subject, "pick me");
+    assert!(!dir.path().join(".git/CHERRY_PICK_HEAD").exists());
+    assert!(!dir.path().join(".git/MERGE_MSG").exists());
+    assert_eq!(read_file_lf(dir.path().join("conflict.txt")), "resolved\n");
+    assert_ne!(head_oid(&repo), main_head);
+}
+
+#[test]
+fn cherry_pick_abort_restores_pre_pick_state() {
+    let (dir, repo, _picked, main_head) = pick_conflict_fixture("CHERRY_PICK_HEAD");
+    let mut engine = Git2Engine::open(dir.path()).unwrap();
+    assert!(matches!(
+        engine.op_state().unwrap(),
+        RepoOpState::CherryPick { .. }
+    ));
+    engine.abort_op().unwrap();
+    assert_eq!(engine.op_state().unwrap(), RepoOpState::None);
+    // HEAD 未动过，工作区/索引复位回 pick 前状态。
+    assert_eq!(head_oid(&repo), main_head);
+    let snapshot = engine.snapshot().unwrap();
+    assert!(
+        snapshot
+            .entries
+            .iter()
+            .all(|entry| !entry.conflict)
+    );
+    assert_eq!(read_file_lf(dir.path().join("conflict.txt")), "ours\n");
+    assert!(!dir.path().join(".git/CHERRY_PICK_HEAD").exists());
+    assert!(!dir.path().join(".git/MERGE_MSG").exists());
+}
+
+#[test]
+fn revert_continue_completes_after_resolving() {
+    let (dir, repo, _reverted, main_head) = pick_conflict_fixture("REVERT_HEAD");
+    let mut engine = Git2Engine::open(dir.path()).unwrap();
+    assert!(matches!(
+        engine.op_state().unwrap(),
+        RepoOpState::Revert { .. }
+    ));
+    let err = engine.continue_op().unwrap_err();
+    assert_eq!(err.kind, GitErrorKind::Conflict);
+    write_file(dir.path(), "conflict.txt", "reverted\n");
+    engine.stage(Path::new("conflict.txt")).unwrap();
+    engine.continue_op().unwrap();
+    assert_eq!(engine.op_state().unwrap(), RepoOpState::None);
+    let rows = engine.graph(5, 0).unwrap().commits;
+    assert_eq!(rows[0].parents, vec![main_head.to_string()]);
+    let detail = engine.commit_detail(&rows[0].hash).unwrap();
+    assert_eq!(detail.subject, "Revert \"pick me\"");
+    assert!(!dir.path().join(".git/REVERT_HEAD").exists());
+    assert!(!dir.path().join(".git/MERGE_MSG").exists());
+    assert_eq!(
+        read_file_lf(dir.path().join("conflict.txt")),
+        "reverted\n"
+    );
+    assert_ne!(head_oid(&repo), main_head);
+}
+
+/// 模拟变基进行中：「重放」提交落在临时分支上、HEAD 游离，目标分支 ref
+/// 停在 orig（与真实 git rebase 的行为一致），便于手工搭状态目录。
+fn detach_head_mid_rebase(repo: &Repository, dir: &Path, base: Oid, tmp_branch: &str) {
+    repo.branch(tmp_branch, &repo.find_commit(base).unwrap(), false)
+        .unwrap();
+    repo.set_head(&format!("refs/heads/{tmp_branch}"))
+        .unwrap();
+    let mut checkout = git2::build::CheckoutBuilder::new();
+    checkout.force();
+    repo.checkout_head(Some(&mut checkout)).unwrap();
+    write_file(dir, "b.txt", "replayed\n");
+    commit_all(repo, "replayed");
+    let mid = head_oid(repo);
+    repo.set_head_detached(mid).unwrap();
+}
+
+#[test]
+fn abort_unopenable_rebase_state_restores_head_and_branch() {
+    let (dir, repo) = init_repo();
+    write_file(dir.path(), "a.txt", "base\n");
+    let base = commit_all(&repo, "base");
+    let branch = repo.head().unwrap().shorthand().unwrap().to_string();
+
+    // 第一阶段：rebase-merge 状态目录（无 cmt/todo 文件，libgit2 打不开，
+    // 走手工复位分支）。
+    detach_head_mid_rebase(&repo, dir.path(), base, "mid-tmp");
+    let rebase_dir = repo.path().join("rebase-merge");
+    fs::create_dir_all(&rebase_dir).unwrap();
+    fs::write(
+        rebase_dir.join("head-name"),
+        format!("refs/heads/{branch}\n"),
+    )
+    .unwrap();
+    fs::write(rebase_dir.join("onto"), format!("{base}\n")).unwrap();
+    fs::write(rebase_dir.join("orig-head"), format!("{base}\n")).unwrap();
+    fs::write(rebase_dir.join("msgnum"), "1\n").unwrap();
+    fs::write(rebase_dir.join("end"), "1\n").unwrap();
+
+    let mut engine = Git2Engine::open(dir.path()).unwrap();
+    assert!(matches!(
+        engine.op_state().unwrap(),
+        RepoOpState::Rebasing { .. }
+    ));
+    engine.abort_op().unwrap();
+    assert_eq!(engine.op_state().unwrap(), RepoOpState::None);
+    // HEAD 回到分支，分支与工作区复位回 orig-head。
+    assert_eq!(repo.head().unwrap().shorthand().unwrap(), branch);
+    assert_eq!(head_oid(
+&repo), base);
+    assert!(!dir.path().join("b.txt").exists());
+    assert_eq!(read_file_lf(dir.path().join("a.txt")), "base\n");
+    assert!(!rebase_dir.exists());
+
+    // 第二阶段：rebase-apply（am）状态目录，复位行为相同。
+    detach_head_mid_rebase(&repo, dir.path(), base, "mid-tmp2");
+    let apply_dir = repo.path().join("rebase-apply");
+    fs::create_dir_all(&apply_dir).unwrap();
+    fs::write(
+        apply_dir.join("head-name"),
+        format!("refs/heads/{branch}\n"),
+    )
+    .unwrap();
+    fs::write(apply_dir.join("onto"), format!("{base}\n")).unwrap();
+    fs::write(apply_dir.join("orig-head"), format!("{base}\n")).unwrap();
+    fs::write(apply_dir.join("next"), "1\n").unwrap();
+    fs::write(apply_dir.join("last"), "1\n").unwrap();
+
+    assert!(matches!(
+        engine.op_state().unwrap(),
+        RepoOpState::Rebasing { .. }
+    ));
+    engine.abort_op().unwrap();
+    assert_eq!(engine.op_state().unwrap(), RepoOpState::None);
+    assert_eq!(repo.head().unwrap().shorthand().unwrap(), branch);
+    assert_eq!(head_oid(&repo), base);
+    assert!(!dir.path().join("b.txt").exists());
+    assert!(!apply_dir.exists());
+}
+
+#[test]
+fn continue_op_on_unopenable_rebase_reports_unsupported() {
+    let (dir, repo) = init_repo();
+    write_file(dir.path(), "a.txt", "base\n");
+    let base = commit_all(&repo, "base");
+    let branch = repo.head().unwrap().shorthand().unwrap().to_string();
+    detach_head_mid_rebase(&repo, dir.path(), base, "mid-tmp");
+
+    let rebase_dir = repo.path().join("rebase-merge");
+    fs::create_dir_all(&rebase_dir).unwrap();
+    fs::write(
+        rebase_dir.join("head-name"),
+        format!("refs/heads/{branch}\n"),
+    )
+    .unwrap();
+    fs::write(rebase_dir.join("onto"), format!("{base}\n")).unwrap();
+    fs::write(rebase_dir.join("orig-head"), format!("{base}\n")).unwrap();
+    fs::write(rebase_dir.join("msgnum"), "1\n").unwrap();
+    fs::write(rebase_dir.join("end"), "1\n").unwrap();
+
+    let mut engine = Git2Engine::open(dir.path()).unwrap();
+    assert!(matches!(
+        engine.op_state().unwrap(),
+        RepoOpState::Rebasing { .. }
+    ));
+    let err = engine.continue_op().unwrap_err();
+    assert_eq!(err.kind, GitErrorKind::Unsupported);
+    assert!(err.user_message.contains("变基"));
+    // 不误清理：状态目录还在，操作状态保留。
+    assert!(rebase_dir.exists());
+    assert!(matches!(
+        engine.op_state().unwrap(),
+        RepoOpState::Rebasing { .. }
+    ));
+}
+
+#[test]
+fn pull_fetches_the_configured_remote_not_origin() {
+    let fixture = make_remote_and_seed();
+    let branch = fixture.branch.clone();
+
+    // 第二个裸远端 fork：repo_a 向它推一个新提交，origin 保持在 base。
+    let fork = fixture._root.path().join("fork.git");
+    let fork_repo = Repository::init_bare(&fork).unwrap();
+    fork_repo
+        .set_head(&format!("refs/heads/{branch}"))
+        .unwrap();
+    drop(fork_repo);
+    fixture
+        .repo_a
+        .remote("fork", fork.to_str().unwrap())
+        .unwrap();
+    write_file(&fixture.a_dir, "from-fork.txt", "fork\n");
+    let fork_tip = commit_all(&fixture.repo_a, "fork change");
+    {
+        let mut remote = fixture.repo_a.find_remote("fork").unwrap();
+        let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
+        remote.push(&[refspec.as_str()], None).unwrap();
+    }
+
+    // repo_b：添加 fork 远程，并把分支 upstream 指到 fork。
+    fixture
+        .repo_b
+        .remote("fork", fork.to_str().unwrap())
+        .unwrap();
+    {
+        let mut config = fixture.repo_b.config().unwrap();
+        config
+            .set_str(&format!("branch.{branch}.remote"), "fork")
+            .unwrap();
+        config
+            .set_str(
+                &format!("branch.{branch}.merge"),
+                &format!("refs/heads/{branch}"),
+            )
+            .unwrap();
+    }
+    fixture
+        .repo_b
+        .reference(
+            &format!("refs/remotes/fork/{branch}"),
+            fixture.base,
+            true,
+            "test",
+        )
+        .unwrap();
+
+    let mut engine = Git2Engine::open(&fixture.b_dir).unwrap();
+    engine.pull(PullStrategy::FfOnly, &mut |_| {}).unwrap();
+
+    let repo_b = Repository::open(&fixture.b_dir).unwrap();
+    // 抓取的是 fork：其跟踪引用前进到新提交，origin 的跟踪引用不动。
+    assert_eq!(
+        repo_b
+            .find_reference(&format!("refs/remotes/fork/{branch}"))
+            .unwrap()
+            .target(),
+        Some(fork_tip)
+    );
+    assert_eq!(
+        repo_b
+            .find_reference(&format!("refs/remotes/origin/{branch}"))
+            .unwrap()
+            .target(),
+        Some(fixture.base)
+    );
+    assert_eq!(head_oid(&repo_b), fork_tip);
+    assert_eq!(read_file_lf(fixture.b_dir.join("from-fork.txt")), "fork\n");
+}
+
+#[test]
+fn force_with_lease_allows_first_push_without_tracking_ref() {
+    let fixture = make_remote_and_seed();
+    let base = fixture.base;
+    // 新分支：远程还没有它，本地也没有跟踪引用。
+    fixture
+        .repo_b
+        .branch(
+            "feat-lease",
+            &fixture.repo_b.find_commit(base).unwrap(),
+            false,
+        )
+        .unwrap();
+    fixture.repo_b.set_head("refs/heads/feat-lease").unwrap();
+    let mut checkout = git2::build::CheckoutBuilder::new();
+    checkout.force();
+    fixture.repo_b.checkout_head(Some(&mut checkout)).unwrap();
+    write_file(&fixture.b_dir, "lease.txt", "lease\n");
+    let feat_oid = commit_all(&fixture.repo_b, "lease");
+
+    let mut engine = Git2Engine::open(&fixture.b_dir).unwrap();
+    let outcome = engine
+        .push(
+            PushOptions {
+                force_with_lease: true,
+                set_upstream: false,
+            },
+            &mut |_| {},
+        )
+        .unwrap();
+    // 远程与跟踪引用都没有这个分支：租约成立，照常推送。
+    assert_eq!(outcome, PushOutcome::Pushed);
+    let bare = Repository::open_bare(&fixture.bare).unwrap();
+    assert_eq!(
+        bare.find_reference("refs/heads/feat-lease").unwrap().target(),
+        Some(feat_oid)
+    );
+}
+
+#[test]
+fn path_git_error_preserves_kind_and_prefixes_the_path() {
+    use git2::{ErrorClass, ErrorCode};
+    // 非 NotFound/Io 的 kind 保留原语义，用户文案加路径前缀。
+    let mapped = path_git_error(
+        Path::new("some/file.txt"),
+        git2::Error::new(
+            ErrorCode::Conflict,
+            ErrorClass::Reference,
+            "conflict in index entry",
+        ),
+    );
+    assert_eq!(mapped.kind, GitErrorKind::Conflict);
+    assert!(mapped.user_message.starts_with("some/file.txt"));
+
+    // NotFound 原样保留（兜底文案自带语境）。
+    let mapped = path_git_error(
+        Path::new("x.txt"),
+        git2::Error::new(ErrorCode::NotFound, ErrorClass::Os, "entry not found"),
+    );
+    assert_eq!(mapped.kind, GitErrorKind::NotFound);
+}
+
+#[test]
+fn bare_repo_error_maps_to_unsupported_not_not_a_repo() {
+    use git2::{ErrorClass, ErrorCode};
+    // 裸仓库也是仓库，不该误报「不是一个 Git 仓库」。
+    let mapped = git_error(git2::Error::new(
+        ErrorCode::BareRepo,
+        ErrorClass::Invalid,
+        "cannot checkout in a bare repository",
+    ));
+    assert_eq!(mapped.kind, GitErrorKind::Unsupported);
+    assert!(mapped.user_message.contains("裸仓库"));
+}
+
+#[test]
+fn diff_conflict_treats_diff3_ancestor_section_as_context() {
+    let (dir, repo) = init_repo();
+    {
+        let mut config = repo.config().unwrap();
+        config.set_str("merge.conflictStyle", "diff3").unwrap();
+    }
+    write_file(dir.path(), "c.txt", "base\n");
+    let base = commit_all(&repo, "base");
+    let main_branch = repo.head().unwrap().shorthand().unwrap().to_string();
+    repo.branch("other", &repo.find_commit(base).unwrap(), false)
+        .unwrap();
+    repo.set_head("refs/heads/other").unwrap();
+    let mut checkout = git2::build::CheckoutBuilder::new();
+    checkout.force();
+    repo.checkout_head(Some(&mut checkout)).unwrap();
+    write_file(dir.path(), "c.txt", "theirs\n");
+    let theirs = commit_all(&repo, "theirs");
+    repo.set_head(&format!("refs/heads/{main_branch}"))
+        .unwrap();
+    let mut checkout = git2::build::CheckoutBuilder::new();
+    checkout.force();
+    repo.checkout_head(Some(&mut checkout)).unwrap();
+    write_file(dir.path(), "c.txt", "ours\n");
+    commit_all(&repo, "ours");
+
+    let annotated = repo.find_annotated_commit(theirs).unwrap();
+    let mut merge_options = MergeOptions::new();
+    repo.merge(&[&annotated], Some(&mut merge_options), None)
+        .unwrap();
+
+    let mut engine = Git2Engine::open(dir.path()).unwrap();
+    let diff = engine.diff(Path::new("c.txt"), DiffArea::Conflict).unwrap();
+    let lines: Vec<&DiffLine> = diff.hunks.iter().flat_map(|hunk| &hunk.lines).collect();
+    // diff3 三段：ours=删、theirs=增、祖先段只作上下文展示。
+    assert!(lines
+        .iter()
+        .any(|line| line.kind == DiffLineKind::Del && line.content == "ours"));
+    assert!(lines
+        .iter()
+        .any(|line| line.kind == DiffLineKind::Add && line.content == "theirs"));
+    assert!(lines
+        .iter()
+        .any(|line| line.kind == DiffLineKind::Context && line.content == "base"));
+    assert!(
+        !lines.iter().any(
+            |line| (line.kind == DiffLineKind::Del || line.kind == DiffLineKind::Add)
+                && line.content == "base"
+        )
+    );
+    assert!(lines
+        .iter()
+        .any(|line| line.kind == DiffLineKind::Context && line.content.starts_with("|||||||")));
+    assert_eq!(diff.deletions, 1);
+    assert_eq!(diff.additions, 1);
+}
+
+#[test]
+fn checkout_branch_rejects_branch_checked_out_in_another_worktree() {
+    let (dir, repo) = init_repo();
+    write_file(dir.path(), "base.txt", "base\n");
+    let base = commit_all(&repo, "base");
+    repo.branch("wt-branch", &repo.find_commit(base).unwrap(), false)
+        .unwrap();
+    repo.branch("free", &repo.find_commit(base).unwrap(), false)
+        .unwrap();
+
+    let wt_parent = tempfile::tempdir().unwrap();
+    let wt_path = wt_parent.path().join("wt1");
+    let wt_ref = repo.find_reference("refs/heads/wt-branch").unwrap();
+    let mut opts = git2::WorktreeAddOptions::new();
+    opts.reference(Some(&wt_ref));
+    let worktree = repo.worktree("wt1", &wt_path, Some(&opts)).unwrap();
+    drop(worktree);
+
+    let mut engine = Git2Engine::open(dir.path()).unwrap();
+    // 已被其它工作树检出的分支：报清晰错误。
+    let err = engine.checkout_branch("wt-branch").unwrap_err();
+    assert_eq!(err.kind, GitErrorKind::Conflict);
+    assert!(err.user_message.contains("wt-branch"));
+    // 未被占用的分支仍可正常切换。
+    engine.checkout_branch("free").unwrap();
+    assert_eq!(repo.head().unwrap().shorthand().unwrap(), "free");
 }

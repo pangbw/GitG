@@ -352,7 +352,13 @@ impl Git2Engine {
             let kind = if raw.starts_with("<<<<<<<") {
                 section = ConflictSection::Ours;
                 DiffLineKind::Context
-            } else if raw.starts_with("=======") && section == ConflictSection::Ours {
+            } else if raw.starts_with("|||||||") && section == ConflictSection::Ours {
+                // diff3/zdiff3：进入共同祖先段。
+                section = ConflictSection::Ancestor;
+                DiffLineKind::Context
+            } else if raw.starts_with("=======")
+                && matches!(section, ConflictSection::Ours | ConflictSection::Ancestor)
+            {
                 section = ConflictSection::Theirs;
                 DiffLineKind::Context
             } else if raw.starts_with(">>>>>>>") && section == ConflictSection::Theirs {
@@ -362,6 +368,8 @@ impl Git2Engine {
                 match section {
                     ConflictSection::Normal => DiffLineKind::Context,
                     ConflictSection::Ours => DiffLineKind::Del,
+                    // 祖先段只作上下文展示，不计入增删。
+                    ConflictSection::Ancestor => DiffLineKind::Context,
                     ConflictSection::Theirs => DiffLineKind::Add,
                 }
             };
@@ -554,6 +562,14 @@ impl Git2Engine {
         }
     }
 
+    fn clear_pick_state(&self) {
+        let _ = self.repo.cleanup_state();
+        let git_dir = self.repo.path();
+        for name in ["CHERRY_PICK_HEAD", "REVERT_HEAD", "MERGE_MSG", "AUTO_MERGE"] {
+            let _ = fs::remove_file(git_dir.join(name));
+        }
+    }
+
     fn merge_into_current(&self, branch: &str) -> Result<(), GitError> {
         let (annotated, is_remote) = self.resolve_branch_annotated(branch)?;
         let target_oid = annotated.id();
@@ -739,8 +755,22 @@ impl Git2Engine {
             if index.has_conflicts() {
                 return Err(conflict_error(&index));
             }
-            let rebase = self.repo.open_rebase(None).map_err(rebase_git_error)?;
-            return self.drive_rebase(rebase, true);
+            match self.repo.open_rebase(None) {
+                Ok(rebase) => return self.drive_rebase(rebase, true),
+                Err(err) => {
+                    // 交互式变基 / am 模式：libgit2 打不开，给明确指引，
+                    // 不落进笼统的「操作失败」。
+                    return Err(GitError::new(
+                        GitErrorKind::Unsupported,
+                        "该变基无法在此继续（交互式/am 模式暂不支持），请用命令行 git rebase --continue 完成，或先中止变基",
+                    )
+                    .with_detail(error_detail(&err)));
+                }
+            }
+        }
+
+        if git_dir.join("CHERRY_PICK_HEAD").is_file() || git_dir.join("REVERT_HEAD").is_file() {
+            return self.continue_pick_or_revert(&git_dir);
         }
 
         Err(GitError {
@@ -748,6 +778,59 @@ impl Git2Engine {
             user_message: "没有进行中的操作".to_string(),
             detail: String::new(),
         })
+    }
+
+    /// 继续遇到冲突的 cherry-pick/revert：提交消息取自 MERGE_MSG，作者保留
+    /// 被 pick/revert 提交的原作者（参照 `git cherry-pick --continue`），
+    /// 提交成功后删除状态文件。
+    fn continue_pick_or_revert(&self, git_dir: &Path) -> Result<(), GitError> {
+        let head_file = if git_dir.join("CHERRY_PICK_HEAD").is_file() {
+            "CHERRY_PICK_HEAD"
+        } else {
+            "REVERT_HEAD"
+        };
+        let picked_oid = read_trimmed(git_dir.join(head_file))
+            .and_then(|text| Oid::from_str(text.trim()).ok())
+            .ok_or_else(|| {
+                GitError::new(
+                    GitErrorKind::NotFound,
+                    format!("无法读取 {head_file}，操作状态可能已损坏"),
+                )
+            })?;
+        let mut index = self.repo.index().map_err(git_error)?;
+        if index.has_conflicts() {
+            return Err(conflict_error(&index));
+        }
+        let tree_oid = index.write_tree().map_err(git_error)?;
+        index.write().map_err(git_error)?;
+        let tree = self.repo.find_tree(tree_oid).map_err(git_error)?;
+        let picked = self.repo.find_commit(picked_oid).map_err(git_error)?;
+        let head_commit = self
+            .repo
+            .head()
+            .map_err(git_error)?
+            .peel_to_commit()
+            .map_err(git_error)?;
+        let author = picked.author();
+        let committer = self.repo.signature().map_err(signature_error)?;
+        let message = read_trimmed(git_dir.join("MERGE_MSG")).unwrap_or_else(|| {
+            picked
+                .summary()
+                .map(str::to_string)
+                .unwrap_or_else(|| "cherry-pick".to_string())
+        });
+        self.repo
+            .commit(
+                Some("HEAD"),
+                &author,
+                &committer,
+                &message,
+                &tree,
+                &[&head_commit],
+            )
+            .map_err(git_error)?;
+        self.clear_pick_state();
+        Ok(())
     }
 
     fn abort_op_impl(&mut self) -> Result<(), GitError> {
@@ -771,12 +854,27 @@ impl Git2Engine {
                 Ok(mut rebase) => {
                     rebase.abort().map_err(rebase_git_error)?;
                 }
-                Err(_) => {
-                    let _ = self.repo.cleanup_state();
-                    let _ = fs::remove_dir_all(git_dir.join("rebase-merge"));
-                    let _ = fs::remove_dir_all(git_dir.join("rebase-apply"));
+                Err(err) => {
+                    // 交互式变基 / am 模式：libgit2 打不开，按状态文件手工复位，
+                    // 原始错误只进 detail。
+                    self.restore_rebase_state(&git_dir)
+                        .map_err(|mapped| mapped.with_detail(error_detail(&err)))?;
                 }
             }
+            return Ok(());
+        }
+
+        if git_dir.join("CHERRY_PICK_HEAD").is_file() || git_dir.join("REVERT_HEAD").is_file() {
+            // cherry-pick/revert 中止：HEAD 尚未随 pick 前进，把索引与工作区
+            // 复位回 HEAD 并删除状态文件即可（参照 `git cherry-pick --abort`，
+            // 约等于 reset --merge）。
+            if let Some(oid) = self.repo.head().ok().and_then(|head| head.target()) {
+                let commit = self.repo.find_commit(oid).map_err(git_error)?;
+                self.repo
+                    .reset(commit.as_object(), ResetType::Hard, None)
+                    .map_err(checkout_git_error)?;
+            }
+            self.clear_pick_state();
             return Ok(());
         }
 
@@ -785,6 +883,52 @@ impl Git2Engine {
             user_message: "没有进行中的操作".to_string(),
             detail: String::new(),
         })
+    }
+
+    /// libgit2 打不开变基（交互式/am 模式或状态目录不完整）时手工复位：
+    /// 读 `orig-head` 与 `head-name`，把工作区/索引 reset --hard 到
+    /// orig-head 的树，并把 HEAD 指回 head-name 分支，最后清理状态目录。
+    fn restore_rebase_state(&self, git_dir: &Path) -> Result<(), GitError> {
+        let dir_name = if git_dir.join("rebase-merge").is_dir() {
+            "rebase-merge"
+        } else {
+            "rebase-apply"
+        };
+        let dir = git_dir.join(dir_name);
+        let orig_oid = read_trimmed(dir.join("orig-head"))
+            .and_then(|text| Oid::from_str(text.trim()).ok());
+        let head_name = read_trimmed(dir.join("head-name"));
+        let mut restored = false;
+        if let Some(oid) = orig_oid {
+            let commit = self.repo.find_commit(oid).map_err(git_error)?;
+            self.repo
+                .reset(commit.as_object(), ResetType::Hard, None)
+                .map_err(checkout_git_error)?;
+            restored = true;
+        }
+        match head_name.as_deref() {
+            Some(name) if name != "HEAD" => {
+                self.repo.set_head(name).map_err(git_error)?;
+                restored = true;
+            }
+            _ => {
+                if let Some(oid) = orig_oid {
+                    self.repo.set_head_detached(oid).map_err(git_error)?;
+                    restored = true;
+                }
+            }
+        }
+        let _ = self.repo.cleanup_state();
+        let _ = fs::remove_dir_all(git_dir.join("rebase-merge"));
+        let _ = fs::remove_dir_all(git_dir.join("rebase-apply"));
+        if restored {
+            Ok(())
+        } else {
+            Err(GitError::new(
+                GitErrorKind::NotFound,
+                "变基状态目录缺少 orig-head/head-name，无法复位",
+            ))
+        }
     }
 
     fn fast_forward_branch_impl(
@@ -967,10 +1111,12 @@ impl Git2Engine {
                     .map(|head| head.oid())
             });
             let _ = remote.disconnect();
-            let lease_ok = matches!(
-                (remote_tip, tracking_oid),
-                (Some(remote_oid), Some(tracked_oid)) if remote_oid == tracked_oid
-            );
+            let lease_ok = match (remote_tip, tracking_oid) {
+                // 首推：远程与本地跟踪引用都还没有这个分支，没有租约可破。
+                (None, None) => true,
+                (Some(remote_oid), Some(tracked_oid)) => remote_oid == tracked_oid,
+                _ => false,
+            };
             if !lease_ok {
                 return Ok(PushOutcome::RejectedNonFastForward { remote_ahead });
             }
@@ -1078,6 +1224,60 @@ impl Git2Engine {
             .map(|(_ahead, behind)| behind)
     }
 
+    /// 目标分支若已被其它工作树检出，返回那个工作树的路径。
+    fn branch_checked_out_elsewhere(&self, branch: &str) -> Option<PathBuf> {
+        let current = normalize_path(&self.workdir);
+        let names = self.repo.worktrees().ok()?;
+        for name in names.iter().flatten() {
+            let worktree = match self.repo.find_worktree(name) {
+                Ok(worktree) => worktree,
+                Err(_) => continue,
+            };
+            let path = worktree.path();
+            if normalize_path(path) == current {
+                continue;
+            }
+            let opened = Repository::open_from_worktree(&worktree)
+                .ok()
+                .or_else(|| Repository::open(path).ok());
+            let Some(repo) = opened else { continue };
+            let head = match repo.head() {
+                Ok(head) => head,
+                Err(_) => continue,
+            };
+            if head.is_branch() && head.shorthand() == Some(branch) {
+                return Some(path.to_path_buf());
+            }
+        }
+        None
+    }
+
+    /// 解析当前分支的 pull 应该抓取哪个远程：`branch.<name>.remote` 优先，
+    /// 其次 upstream 引用的远程前缀，最后回退 `origin`（与
+    /// `fast_forward_branch_impl` 同口径）。
+    fn pull_remote_name(&self) -> String {
+        let Some(branch) = self.current_branch_name() else {
+            return "origin".to_string();
+        };
+        if let Some(name) = self
+            .repo
+            .config()
+            .ok()
+            .and_then(|config| config.get_string(&format!("branch.{branch}.remote")).ok())
+            .filter(|name| !name.is_empty())
+        {
+            return name;
+        }
+        if let Ok(local) = self.repo.find_branch(&branch, BranchType::Local)
+            && let Ok(upstream) = local.upstream()
+            && let Some(name) = upstream.name().ok().flatten()
+            && let Some((remote, _)) = name.split_once('/')
+        {
+            return remote.to_string();
+        }
+        "origin".to_string()
+    }
+
     fn checkout_branch_impl(&self, branch: &str) -> Result<(), GitError> {
         if self.repo.state() != RepositoryState::Clean {
             return Err(GitError {
@@ -1085,6 +1285,15 @@ impl Git2Engine {
                 user_message: "仓库有进行中的合并或变基操作，无法切换分支".to_string(),
                 detail: String::new(),
             });
+        }
+        if let Some(worktree_path) = self.branch_checked_out_elsewhere(branch) {
+            return Err(GitError::new(
+                GitErrorKind::Conflict,
+                format!(
+                    "分支 {branch} 已被工作树 {} 检出",
+                    worktree_path.display()
+                ),
+            ));
         }
         let local_refname = format!("refs/heads/{branch}");
         let remote_refname = format!("refs/remotes/{branch}");
@@ -1938,7 +2147,8 @@ impl GitEngine for Git2Engine {
         strategy: PullStrategy,
         progress: &mut dyn FnMut(SyncProgress),
     ) -> Result<(), GitError> {
-        self.fetch_remote(None, SyncOp::Pull, progress)?;
+        let remote_name = self.pull_remote_name();
+        self.fetch_remote(Some(&remote_name), SyncOp::Pull, progress)?;
         let no_upstream = || GitError {
             kind: GitErrorKind::NotFound,
             user_message: "当前分支没有上游，请先推送并设置上游".to_string(),
@@ -2069,6 +2279,8 @@ impl GitEngine for Git2Engine {
 enum ConflictSection {
     Normal,
     Ours,
+    /// diff3/zdiff3 风格的共同祖先段（`|||||||` 起）。
+    Ancestor,
     Theirs,
 }
 
@@ -2256,12 +2468,10 @@ fn split_commit_message(message: &str) -> (String, String) {
     (subject, body)
 }
 
-/// 把 libgit2 / OpenSSL 的网络与认证错误翻译成可读的中文提示；非网络类错误返回 None。
-/// 把 libgit2 / OpenSSL 的原始错误翻译成映射表里的可读中文提示；不在映射范围内返回 None。
-fn readable_remote_error(err: &git2::Error) -> Option<GitError> {
-    let msg = err.message();
-    let lower = msg.to_ascii_lowercase();
-    let detail = error_detail(err);
+/// 把 libgit2 / OpenSSL 的网络与认证错误按 (code, class, message) 翻译成可读的
+/// 中文提示；非网络类错误返回 None。拆成纯函数便于测试直接喂合成错误。
+fn classify_remote_error(code: ErrorCode, class: ErrorClass, message: &str) -> Option<GitError> {
+    let lower = message.to_ascii_lowercase();
     // 仓库/引用锁：任何类别都可能出现，优先于网络判断。
     if lower.contains("index.lock")
         || lower.contains("cannot lock ref")
@@ -2269,46 +2479,59 @@ fn readable_remote_error(err: &git2::Error) -> Option<GitError> {
         || (lower.contains("unable to create") && lower.contains(".lock"))
     {
         return Some(
-            GitError::new(GitErrorKind::Locked, "仓库正被其他工具占用，请稍后重试")
-                .with_detail(detail),
+            GitError::new(GitErrorKind::Locked, "仓库正被其他工具占用，请稍后重试"),
         );
     }
     // 非快进被拒：libgit2 在 push 回调里以 Reference 类别的英文文本报告。
-    if err.code() == ErrorCode::NotFastForward
+    if code == ErrorCode::NotFastForward
         || lower.contains("not fast-forward")
         || lower.contains("non-fast-forward")
         || lower.contains("failed to push some refs")
     {
-        return Some(
-            GitError::new(
-                GitErrorKind::NonFastForward,
-                "远端有新的提交，请先拉取再推送",
-            )
-            .with_detail(detail),
-        );
+        return Some(GitError::new(
+            GitErrorKind::NonFastForward,
+            "远端有新的提交，请先拉取再推送",
+        ));
     }
     let is_remote = matches!(
-        err.class(),
+        class,
         ErrorClass::Net
             | ErrorClass::Ssl
             | ErrorClass::Http
             | ErrorClass::Ssh
             | ErrorClass::Callback
-    ) || err.code() == ErrorCode::Auth;
+    ) || code == ErrorCode::Auth;
     if !is_remote {
         return None;
     }
-    let (kind, message) = if lower.contains("404") {
+    let (kind, text) = if lower.contains("404") {
         (GitErrorKind::NotFound, "远程仓库不存在或无权访问")
+    } else if lower.contains("403") {
+        (
+            GitErrorKind::Auth,
+            "认证或权限被拒 · 请检查令牌或仓库权限",
+        )
+    } else if lower.contains("407") {
+        (
+            GitErrorKind::Auth,
+            "代理需要认证（HTTP 407）· 请检查代理地址与凭据",
+        )
     } else if lower.contains("401")
-        || lower.contains("403")
         || lower.contains("authentication")
         || lower.contains("unauthorized")
-        || err.code() == ErrorCode::Auth
+        || code == ErrorCode::Auth
     {
         (
             GitErrorKind::Auth,
             "认证失败 · 请检查令牌、凭据助手或 SSH 密钥",
+        )
+    } else if lower.contains("host key")
+        || lower.contains("hostkey")
+        || lower.contains("known_hosts")
+    {
+        (
+            GitErrorKind::Network,
+            "SSH 主机密钥校验失败 · 请在命令行确认主机指纹后重试",
         )
     } else if lower.contains("ssl")
         || lower.contains("tls")
@@ -2331,7 +2554,14 @@ fn readable_remote_error(err: &git2::Error) -> Option<GitError> {
     } else {
         (GitErrorKind::Network, "网络操作失败 · 详情见悬停提示")
     };
-    Some(GitError::new(kind, message).with_detail(detail))
+    Some(GitError::new(kind, text))
+}
+
+/// 把 libgit2 / OpenSSL 的原始错误翻译成映射表里的可读中文提示；不在映射范围内返回 None。
+/// 原始错误原文只进 `detail`，供悬停提示/复制排查。
+fn readable_remote_error(err: &git2::Error) -> Option<GitError> {
+    classify_remote_error(err.code(), err.class(), err.message())
+        .map(|error| error.with_detail(error_detail(err)))
 }
 
 /// 底层错误原文：`code: message`，放进 `detail` 供悬停提示/复制排查。
@@ -2362,6 +2592,10 @@ fn git_error(err: git2::Error) -> GitError {
     if let Some(readable) = readable_remote_error(&err) {
         return readable;
     }
+    // 裸仓库也是仓库，不该误报「不是一个 Git 仓库」；单独给不支持的文案。
+    if err.code() == ErrorCode::BareRepo {
+        return GitError::new(GitErrorKind::Unsupported, "暂不支持裸仓库").with_detail(detail);
+    }
     let kind = match err.code() {
         ErrorCode::NotFound => GitErrorKind::NotFound,
         ErrorCode::Auth => GitErrorKind::Auth,
@@ -2369,7 +2603,6 @@ fn git_error(err: git2::Error) -> GitError {
             GitErrorKind::Conflict
         }
         ErrorCode::NotFastForward => GitErrorKind::NonFastForward,
-        ErrorCode::BareRepo => GitErrorKind::NotARepo,
         _ => match err.class() {
             ErrorClass::Net | ErrorClass::Ssl | ErrorClass::Http | ErrorClass::Ssh => {
                 GitErrorKind::Network
@@ -2384,9 +2617,11 @@ fn git_error(err: git2::Error) -> GitError {
 fn path_git_error(path: &Path, err: git2::Error) -> GitError {
     let mapped = git_error(err);
     match mapped.kind {
+        // NotFound/Io 的兜底文案本身已带路径语境，原样保留。
         GitErrorKind::NotFound | GitErrorKind::Io => mapped,
+        // 其它 kind 保留原语义，只给用户文案加路径前缀。
         _ => GitError::new(
-            GitErrorKind::Io,
+            mapped.kind,
             format!("{}: {}", path.display(), mapped.user_message),
         )
         .with_detail(mapped.detail),

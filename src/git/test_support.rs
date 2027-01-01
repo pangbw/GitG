@@ -6,7 +6,8 @@ use std::path::Path;
 use git2::{IndexAddOption, Oid, Repository, Signature};
 use tempfile::TempDir;
 
-fn init_repo() -> (TempDir, Repository) {
+/// 新建带 user.name/user.email 配置的临时仓库。
+pub fn init_repo() -> (TempDir, Repository) {
     let dir = tempfile::tempdir().expect("tempdir");
     let repo = Repository::init(dir.path()).expect("init repo");
     {
@@ -43,7 +44,8 @@ pub fn repo_with_changes() -> TempDir {
     dir
 }
 
-fn write_file(root: &Path, relative: &str, content: &str) {
+/// 在仓库根下写文件（自动建父目录）。
+pub fn write_file(root: &Path, relative: &str, content: &str) {
     let path = root.join(relative);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).expect("create parent");
@@ -51,8 +53,9 @@ fn write_file(root: &Path, relative: &str, content: &str) {
     fs::write(path, content).expect("write file");
 }
 
-fn commit_all(repo: &Repository, message: &str) {
-    let _ = commit_all_with_oid(repo, message);
+/// 暂存全部改动并提交到当前 HEAD，返回新提交的 oid。
+pub fn commit_all(repo: &Repository, message: &str) -> Oid {
+    commit_all_with_oid(repo, message)
 }
 
 fn commit_all_with_oid(repo: &Repository, message: &str) -> Oid {
