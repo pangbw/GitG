@@ -224,8 +224,6 @@ pub struct IndexIndicator {
     pub min_spin_until: Option<Instant>,
     /// 最近一次索引/snapshot 请求完成的时间。
     pub last_done_at: Option<Instant>,
-    /// 来自同步进度事件的可选进度百分比。
-    pub percent: Option<u8>,
 }
 
 impl IndexIndicator {
@@ -242,7 +240,6 @@ impl IndexIndicator {
     pub fn mark_done(&mut self, now: Instant) {
         self.active_until = None;
         self.last_done_at = Some(now);
-        self.percent = None;
     }
 }
 
@@ -289,7 +286,6 @@ impl RepoSession {
     pub fn request_snapshot(&mut self) {
         self.handle.snapshot();
         self.index_indicator.mark_active(Instant::now());
-        self.index_indicator.percent = None;
     }
 
     pub fn request_meta(&mut self) {
@@ -318,7 +314,6 @@ impl RepoSession {
         self.syncing_op = Some(SyncOp::Fetch);
         self.sync_progress = None;
         self.demo_injection.begin(self.syncing_op);
-        self.index_indicator.percent = None;
         self.handle.fetch();
     }
 
@@ -327,7 +322,6 @@ impl RepoSession {
         self.syncing_op = Some(SyncOp::Pull);
         self.sync_progress = None;
         self.demo_injection.begin(self.syncing_op);
-        self.index_indicator.percent = None;
         self.handle.pull(strategy);
     }
 
@@ -343,7 +337,6 @@ impl RepoSession {
         self.syncing_op = Some(SyncOp::Push);
         self.sync_progress = None;
         self.demo_injection.begin(self.syncing_op);
-        self.index_indicator.percent = None;
         self.handle.push(opts);
     }
 
@@ -352,7 +345,6 @@ impl RepoSession {
         self.syncing_op = None;
         self.sync_progress = None;
         self.demo_injection.begin(self.syncing_op);
-        self.index_indicator.percent = None;
         self.handle.continue_op();
     }
 
@@ -361,7 +353,6 @@ impl RepoSession {
         self.syncing_op = None;
         self.sync_progress = None;
         self.demo_injection.begin(self.syncing_op);
-        self.index_indicator.percent = None;
         self.handle.abort_op();
     }
 
@@ -370,7 +361,6 @@ impl RepoSession {
         self.syncing_op = None;
         self.sync_progress = None;
         self.demo_injection.begin(self.syncing_op);
-        self.index_indicator.percent = None;
         self.handle.checkout_branch(branch.to_string());
     }
 
@@ -379,7 +369,6 @@ impl RepoSession {
         self.syncing_op = None;
         self.sync_progress = None;
         self.demo_injection.begin(self.syncing_op);
-        self.index_indicator.percent = None;
         self.handle.merge(branch.to_string());
     }
 
@@ -388,7 +377,6 @@ impl RepoSession {
         self.syncing_op = None;
         self.sync_progress = None;
         self.demo_injection.begin(self.syncing_op);
-        self.index_indicator.percent = None;
         self.handle.rebase(onto.to_string());
     }
 
@@ -397,7 +385,6 @@ impl RepoSession {
         self.syncing_op = Some(SyncOp::Pull);
         self.sync_progress = None;
         self.demo_injection.begin(self.syncing_op);
-        self.index_indicator.percent = None;
         self.handle.pull_branch(branch.to_string());
     }
 
@@ -406,7 +393,6 @@ impl RepoSession {
         self.syncing_op = Some(SyncOp::Push);
         self.sync_progress = None;
         self.demo_injection.begin(self.syncing_op);
-        self.index_indicator.percent = None;
         self.handle
             .push_branch(branch.to_string(), force_with_lease);
     }
@@ -553,7 +539,7 @@ pub fn pick_sync_bar(session: &RepoSession) -> SyncBarState {
                 stage: None,
                 done: None,
                 total: None,
-                percent: session.index_indicator.percent,
+                percent: None,
             },
         };
         return SyncBarState::Progress(progress);
@@ -1403,7 +1389,6 @@ impl GitGApp {
                         }
                     }
                     RepoEvent::SyncProgress(progress) => {
-                        session.index_indicator.percent = progress.percent;
                         session.sync_progress = Some(progress);
                     }
                     RepoEvent::CommitDetail { oid, result, .. } => {
@@ -1486,7 +1471,9 @@ impl GitGApp {
                             session.index_indicator.last_done_at = Some(now);
                         } else {
                             session.active_job = Some(job);
-                            session.index_indicator.mark_active(now);
+                            // 同步类 job（抓取/拉取/推送等）不点亮索引指示器：
+                            // syncing/syncing_op 已表明身份，索引指示器只留给
+                            // request_snapshot / stats 这类真索引请求。
                         }
                     }
                     RepoEvent::Error(err) => {
@@ -1500,7 +1487,6 @@ impl GitGApp {
                         session.syncing = false;
                         session.syncing_op = None;
                         session.sync_progress = None;
-                        session.index_indicator.percent = None;
                         session.request_meta();
                         match (op, result) {
                             (OpKind::Commit, Ok(OpOutcome::Commit { oid })) => {
@@ -3948,14 +3934,12 @@ mod tests {
         indicator.mark_active(base);
         assert_eq!(indicator.active_until, Some(base));
         assert_eq!(indicator.min_spin_until, Some(base + INDEX_MIN_SPIN));
-        indicator.percent = Some(42);
         indicator.mark_done(base + Duration::from_millis(50));
         assert!(indicator.active_until.is_none());
         assert_eq!(
             indicator.last_done_at,
             Some(base + Duration::from_millis(50))
         );
-        assert!(indicator.percent.is_none());
         // spinner 保持可见直到最小 spinner 间隔结束。
         assert_eq!(
             index_indicator_state(

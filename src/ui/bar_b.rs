@@ -7,7 +7,9 @@ use crate::app::{
     GitGApp, INDEX_DONE_WINDOW, IndexIndicatorState, Modal, PushEntry, RepoSession, ViewState,
     choose_pull_strategy, index_indicator_state, push_entry,
 };
-use crate::git::types::{HeadState, PullStrategy, RepoOpState, Snapshot, SyncOp, WorktreeInfo};
+use crate::git::types::{
+    HeadState, PullStrategy, RepoOpState, Snapshot, SyncOp, SyncProgress, WorktreeInfo,
+};
 
 pub const REPO_ROW_HEIGHT: f32 = 34.0;
 pub const WORKTREE_ROW_HEIGHT: f32 = 30.0;
@@ -16,7 +18,6 @@ pub const BAR_B_TOTAL_HEIGHT: f32 = BAR_B_HEIGHT + 1.0;
 
 pub const OPEN_REPO_DIALOG: &str = "gitg.open_repo";
 const SYNC_BUTTON_HEIGHT: f32 = 23.0;
-const SYNC_PROGRESS_WIDTH: f32 = 70.0;
 
 enum BarAction {
     ActivateRepo(usize),
@@ -528,6 +529,58 @@ fn toolbar_button(
     response
 }
 
+/// 同步按钮上正在跑的操作显示的百分比：只有当前正在跑的那个操作、
+/// 且 worker 报了进度百分比时才返回值；否则 None。
+///
+/// 索引指示器不再携带百分比（gtask_29e6729e5e）：百分比属于同步进度，
+/// 只在对应按钮上显示。
+pub fn sync_button_percent(
+    syncing_op: Option<SyncOp>,
+    op: SyncOp,
+    progress: Option<&SyncProgress>,
+) -> Option<u8> {
+    if syncing_op != Some(op) {
+        return None;
+    }
+    progress.filter(|progress| progress.op == op).and_then(|p| p.percent)
+}
+
+/// 拉取按钮的悬停提示（gtask_f2540bf3f6）。
+///
+/// 文案矩阵：
+/// - 可点 且 behind ≥ 1：「拉取 · 落后 N 个提交」（N 与 worktree 标签 ↓N 同源同值，
+///   都来自 snapshot.head 的 behind）；
+/// - 可点 且 behind 为 0/None（无上游、游离 HEAD、快照未到）：保持原文案
+///   「拉取（选择策略）」，不写「落后 0」也不写「已是最新」；
+/// - 禁用：只说原因 —— worker 断连说「仓库连接已断开」，同步中按当前操作说
+///   「正在抓取…/正在拉取…/正在推送…」，禁用态不带落后数。
+pub fn pull_tooltip(
+    head: Option<&HeadState>,
+    can_sync: bool,
+    worker_dead: bool,
+    syncing_op: Option<SyncOp>,
+) -> String {
+    if worker_dead {
+        return "仓库连接已断开".to_string();
+    }
+    if !can_sync {
+        return match syncing_op {
+            Some(SyncOp::Fetch) => "正在抓取…".to_string(),
+            Some(SyncOp::Pull) => "正在拉取…".to_string(),
+            Some(SyncOp::Push) => "正在推送…".to_string(),
+            None => "正在同步…".to_string(),
+        };
+    }
+    if let Some(HeadState::Normal {
+        behind: Some(behind), ..
+    }) = head
+        && *behind >= 1
+    {
+        return format!("拉取 · 落后 {behind} 个提交");
+    }
+    "拉取（选择策略）".to_string()
+}
+
 fn render_sync_controls(
     ui: &mut Ui<'_>,
     session: &RepoSession,
@@ -535,10 +588,16 @@ fn render_sync_controls(
     actions: &mut Vec<BarAction>,
 ) {
     let can_sync = !session.syncing && !session.worker_dead;
-    let percent = session.index_indicator.percent;
     let loading_fetch = session.syncing && session.syncing_op == Some(SyncOp::Fetch);
     let loading_pull = session.syncing && session.syncing_op == Some(SyncOp::Pull);
     let loading_push = session.syncing && session.syncing_op == Some(SyncOp::Push);
+
+    let fetch_percent =
+        sync_button_percent(session.syncing_op, SyncOp::Fetch, session.sync_progress.as_ref());
+    let pull_percent =
+        sync_button_percent(session.syncing_op, SyncOp::Pull, session.sync_progress.as_ref());
+    let push_percent =
+        sync_button_percent(session.syncing_op, SyncOp::Push, session.sync_progress.as_ref());
 
     let fetch = toolbar_button(
         ui,
@@ -546,21 +605,26 @@ fn render_sync_controls(
         "抓取",
         can_sync,
         loading_fetch,
-        if loading_fetch { percent } else { None },
+        if loading_fetch { fetch_percent } else { None },
         "抓取远程更新",
     );
     if fetch.clicked() && can_sync {
         actions.push(BarAction::SyncFetch);
     }
 
+    // 落后数在 fetch 之后、push 之前取：拉取按钮的悬停提示要用
+    // （gtask_f2540bf3f6；与 worktree 标签 ↓N 同源，都来自 snapshot.head）。
+    let head = session.snapshot.as_ref().map(|snapshot| &snapshot.head);
+
+    let pull_tooltip = pull_tooltip(head, can_sync, session.worker_dead, session.syncing_op);
     let pull = toolbar_button(
         ui,
         IconName::ArrowDown,
         "拉取 ⌄",
         can_sync,
         loading_pull,
-        if loading_pull { percent } else { None },
-        "拉取（选择策略）",
+        if loading_pull { pull_percent } else { None },
+        &pull_tooltip,
     );
     if can_sync {
         let current = view.pull_strategy;
@@ -592,7 +656,6 @@ fn render_sync_controls(
         view.pull_menu_open = false;
     }
 
-    let head = session.snapshot.as_ref().map(|snapshot| &snapshot.head);
     let push_head_ok = matches!(head, Some(HeadState::Normal { .. }));
     let push_enabled = can_sync && push_head_ok;
     let push = toolbar_button(
@@ -601,7 +664,7 @@ fn render_sync_controls(
         "推送",
         push_enabled,
         loading_push,
-        if loading_push { percent } else { None },
+        if loading_push { push_percent } else { None },
         "推送当前分支",
     );
     if push.clicked() && push_enabled {
@@ -624,19 +687,6 @@ fn render_index_indicator(ui: &mut Ui<'_>, session: &RepoSession) {
         IndexIndicatorState::Indexing => {
             ui.spinner().size(12.0);
             ui.text("索引中").text_sm().muted();
-            if let Some(percent) = indicator.percent {
-                let percent = percent.min(100);
-                ui.text(format!("{percent}%")).text_sm().muted();
-                let fill = SYNC_PROGRESS_WIDTH * (percent as f32 / 100.0);
-                let accent = theme.accent;
-                let track = theme.border;
-                ui.canvas(SYNC_PROGRESS_WIDTH, 3.0).paint(move |p| {
-                    p.rounded(Rect::new(0.0, 0.0, SYNC_PROGRESS_WIDTH, 3.0), 1.5, track);
-                    if fill > 0.0 {
-                        p.rounded(Rect::new(0.0, 0.0, fill, 3.0), 1.5, accent);
-                    }
-                });
-            }
         }
         IndexIndicatorState::Done => {
             ui.text("✓ 索引完成").text_sm().text_color(theme.success);
