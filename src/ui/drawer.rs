@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use cpui::{Align, Color, CursorIcon, Style, Theme, Ui};
 
 use super::diff_view;
-use super::row_style::render_stats_pair;
+use super::row_style::{render_stats_pair, RowPalette};
 use crate::app::{
     CurrentObject, ListSection, RepoSession, ViewState, diff_area_for_section, diff_key_for_change,
     diff_key_for_commit, relative_time,
@@ -211,10 +211,12 @@ fn render_detail_bar(ui: &mut Ui<'_>, session: &RepoSession, view: &mut ViewStat
                     }
                 }
                 Some(CurrentObject::Change { section, path }) => {
+                    // 亮色全局 token 对自带浅底不足 4.5:1;行级色板按主题给 AA 色。
+                    let palette = RowPalette::for_theme(&theme);
                     let (label, color) = match section {
-                        ListSection::Staged => ("已暂存", theme.accent),
-                        ListSection::Unstaged => ("未暂存", theme.warning),
-                        ListSection::Conflict => ("冲突 · 待解决", theme.danger),
+                        ListSection::Staged => ("已暂存", palette.accent),
+                        ListSection::Unstaged => ("未暂存", palette.warning),
+                        ListSection::Conflict => ("冲突 · 待解决", palette.danger),
                     };
                     render_pill(ui, label, color, color.alpha(0.14), color, &theme);
                     let (_kind, old_path, is_conflict) =
@@ -235,7 +237,7 @@ fn render_detail_bar(ui: &mut Ui<'_>, session: &RepoSession, view: &mut ViewStat
                         Some(diff) if is_conflict || section == ListSection::Conflict => {
                             ui.text(format!("{} 处冲突", diff_view::conflict_count(diff)))
                                 .text_sm()
-                                .text_color(theme.warning);
+                                .text_color(RowPalette::for_theme(&theme).warning);
                         }
                         Some(diff) if diff.binary => {
                             ui.text("二进制").text_sm().muted();

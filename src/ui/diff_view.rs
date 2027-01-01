@@ -5,7 +5,7 @@ use cpui::{Align, Color, IconName, Rect, Sizing, Style, Theme, Ui};
 use crate::app::DiffMode;
 use crate::git::types::{DiffArea, DiffLine, DiffLineKind, EntryKind, FileDiff, Hunk};
 
-use super::row_style::render_stats_pair;
+use super::row_style::{render_stats_pair, RowPalette};
 
 const LINE_NUMBER_WIDTH: f32 = 46.0;
 const MARKER_WIDTH: f32 = 22.0;
@@ -434,7 +434,7 @@ fn render_stats(
         Some(diff) if area == Some(DiffArea::Conflict) => {
             ui.text(format!("{} 处冲突", conflict_count(diff)))
                 .text_sm()
-                .text_color(theme.warning);
+                .text_color(RowPalette::for_theme(theme).warning);
         }
         Some(diff) if diff.hunks.is_empty() && (diff.old_path.is_some() || old_path.is_some()) => {
             ui.text("无内容改动").text_sm().muted();
@@ -820,16 +820,18 @@ pub fn render(
 
     if let Some(diff) = diff {
         if diff.truncated {
+            // 亮色全局 warning 压 warning·0.14 底不足 4.5:1;行级色板同构替换。
+            let banner = RowPalette::for_theme(&theme).warning;
             ui.row()
                 .w_fill()
                 .h(22.0)
                 .px(10.0)
                 .items_center()
-                .bg(theme.warning.alpha(0.14))
+                .bg(banner.alpha(0.14))
                 .children(|ui| {
                     ui.text("diff 过大 · 仅显示前 20000 行")
                         .text_sm()
-                        .text_color(theme.warning);
+                        .text_color(banner);
                 });
         }
         if diff.binary {

@@ -403,8 +403,12 @@ impl RepoSession {
 pub enum Modal {
     FirstPush { branch: String, remote: String },
     ForceWithLease { remote_ahead: Option<usize> },
-    AbortOp { rebasing: bool },
-    ContinueBlocked { conflicts: usize, rebasing: bool },
+    /// 中止的目标操作名:「合并」「变基」「Cherry-pick」「Revert」。
+    /// 原先是 `rebasing: bool`,Cherry-pick/Revert 进行中会误标「中止合并」。
+    AbortOp { op: String },
+    /// `label` 是同步条上继续按钮的文字(「继续合并」/「继续变基」/「继续」),
+    /// 弹框正文按实际按钮指代,不再按 rebasing 二选一。
+    ContinueBlocked { conflicts: usize, label: String },
 }
 
 /// 同步操作运行期间 sync bar 显示的进度载荷。
@@ -606,11 +610,14 @@ pub fn pick_sync_bar(session: &RepoSession) -> SyncBarState {
     SyncBarState::None
 }
 
-/// push 被拒时 sync bar 的文本。
-pub fn rejected_sync_text(branch: &str, remote_ahead: Option<usize>) -> String {
+/// push 被拒时 sync bar 的文本。`remote` 是推送目标的真实远端名
+/// (由 upstream/branch 配置解析,回退 origin),不再写死 "origin"。
+pub fn rejected_sync_text(branch: &str, remote_ahead: Option<usize>, remote: &str) -> String {
     match remote_ahead {
-        Some(count) => format!("⚠ 推送被拒（非快进）· origin/{branch} 有 {count} 个本地没有的提交"),
-        None => format!("⚠ 推送被拒（非快进）· origin/{branch} 远端有新提交"),
+        Some(count) => {
+            format!("⚠ 推送被拒（非快进）· {remote}/{branch} 有 {count} 个本地没有的提交")
+        }
+        None => format!("⚠ 推送被拒（非快进）· {remote}/{branch} 远端有新提交"),
     }
 }
 
@@ -1171,18 +1178,34 @@ impl GitGApp {
 
     fn handle_dropped_files(&mut self, ui: &mut Ui<'_>) {
         let dropped = ui.dropped_files().to_vec();
+        // 与 CLI/文件对话框路径统一:错误走 Toast::git_error(可读文案 + detail
+        // 悬停原文),不再吞掉 GitError 一律误报「不是 Git 仓库」;多路径失败
+        // 合并为一条(旧行为循环里逐条覆盖,只剩最后一条)。
+        let mut first_toast: Option<Toast> = None;
+        let mut failed = 0usize;
         for action in drop_paths_to_actions(&dropped) {
             match action {
                 DropAction::Open(path) => {
-                    if self.open_repo(&path).is_err() {
-                        self.view.toast =
-                            Some(Toast::error(format!("不是 Git 仓库：{}", path.display())));
+                    if let Err(err) = self.open_repo(&path) {
+                        failed += 1;
+                        if first_toast.is_none() {
+                            first_toast = Some(Toast::git_error(&err));
+                        }
                     }
                 }
                 DropAction::Toast(message) => {
-                    self.view.toast = Some(Toast::error(message));
+                    failed += 1;
+                    if first_toast.is_none() {
+                        first_toast = Some(Toast::error(message));
+                    }
                 }
             }
+        }
+        if let Some(mut toast) = first_toast {
+            if failed > 1 {
+                toast.message = format!("{}（{} 项失败）", toast.message, failed);
+            }
+            self.view.toast = Some(toast);
         }
     }
 
@@ -1527,7 +1550,12 @@ impl GitGApp {
                                     }
                                     PushOutcome::AuthFailed => {
                                         if is_active {
-                                            view.toast = Some(Toast::error("推送失败：认证失败"));
+                                            // 与引擎的认证映射文案(git2_engine 的
+                                            // readable_remote_error/fallback_message)统一,
+                                            // 给出下一步;旧文案「推送失败：认证失败」是死路。
+                                            view.toast = Some(Toast::error(
+                                                "推送失败：认证失败 · 请检查令牌、凭据助手或 SSH 密钥",
+                                            ));
                                         }
                                     }
                                 }
@@ -1647,10 +1675,12 @@ impl GitGApp {
             if ui.take_key(Key::Escape) {
                 self.cancel_modal();
                 ui.close_dialog(MODAL_DIALOG_KEY);
-            } else if ui.take_key(Key::Enter) {
-                self.confirm_modal();
-                ui.close_dialog(MODAL_DIALOG_KEY);
             }
+            // Enter 不再在 app 层无条件劫持成确认:对话框里聚焦的按钮自己原生
+            // 激活(Space/Enter),确认按钮在打开时被 focus_on_open 提名为默认
+            // 焦点(见 ui/modal.rs)。旧行为 take_key(Enter) 在按钮看到键之前
+            // 就吞掉它,键盘用户 Tab 到「取消」按 Enter 也会执行确认——
+            // force-with-lease/中止这类危险操作是实打实的误触。
             return;
         }
         if self.view.badge_menu.is_some() && ui.take_key(Key::Escape) {

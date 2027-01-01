@@ -10,6 +10,7 @@ use crate::app::{
 use crate::git::types::{
     HeadState, PullStrategy, RepoOpState, Snapshot, SyncOp, SyncProgress, WorktreeInfo,
 };
+use super::row_style::RowPalette;
 
 pub const REPO_ROW_HEIGHT: f32 = 34.0;
 pub const WORKTREE_ROW_HEIGHT: f32 = 30.0;
@@ -416,7 +417,11 @@ fn render_worktree_row(
                                 theme.muted_foreground
                             });
                         if let Some(dirty) = &label.dirty {
-                            ui.text(dirty).text_sm().text_color(theme.warning);
+                            // 亮色全局 warning(#D97706)对白底只有 3.19:1;
+                            // 行级色板亮色 #92400E ≥5.3:1,暗色不变。
+                            ui.text(dirty)
+                                .text_sm()
+                                .text_color(RowPalette::for_theme(&theme).warning);
                         }
                         if let Some(upstream) = &label.upstream {
                             ui.text(upstream).text_sm().muted();
@@ -454,9 +459,11 @@ fn render_op_state_label(ui: &mut Ui<'_>, state: &RepoOpState) {
     let Some(label) = op_state_label(state) else {
         return;
     };
+    let palette = RowPalette::for_theme(&theme);
     let (foreground, background, prominent) = match state {
+        // 亮色全局 warning 压 warning·0.16 底只有约 2.7:1;行级色板同构替换。
         RepoOpState::Merging { .. } | RepoOpState::Rebasing { .. } => {
-            (theme.warning, theme.warning.alpha(0.16), true)
+            (palette.warning, palette.warning.alpha(0.16), true)
         }
         _ => (theme.muted_foreground, theme.muted, false),
     };
@@ -689,7 +696,10 @@ fn render_index_indicator(ui: &mut Ui<'_>, session: &RepoSession) {
             ui.text("索引中").text_sm().muted();
         }
         IndexIndicatorState::Done => {
-            ui.text("✓ 索引完成").text_sm().text_color(theme.success);
+            // 亮色全局 success(#16A34A)对白底 3.30:1;行级色板亮色 #166534 ≥5.3:1。
+            ui.text("✓ 索引完成")
+                .text_sm()
+                .text_color(RowPalette::for_theme(&theme).success);
             if let Some(done_at) = indicator.last_done_at {
                 let elapsed = now.saturating_duration_since(done_at);
                 if let Some(remaining) = INDEX_DONE_WINDOW.checked_sub(elapsed)

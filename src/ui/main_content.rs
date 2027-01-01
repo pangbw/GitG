@@ -11,6 +11,7 @@ use crate::app::{
     current_branch_name, execute_badge_action, relative_time, select_commit_object,
 };
 use crate::git::types::{GraphRow, HeadState, RefBadge, RefKind, Snapshot};
+use super::row_style::RowPalette;
 
 const GRAPH_HEADER_HEIGHT: f32 = 34.0;
 const GRAPH_ROW_HEIGHT: f32 = 30.0;
@@ -435,11 +436,14 @@ fn render_graph_row(
 }
 
 fn render_badge(ui: &mut Ui<'_>, badge: &RefBadge, theme: &Theme) -> (Rect, bool) {
+    // 亮色全局 accent/warning 对浅底不足 4.5:1(accent 2.94、warning 更低);
+    // 行级色板按主题给 AA 达标色,暗色与设计师验收值一致。
+    let palette = RowPalette::for_theme(theme);
     let (foreground, background, border) = match badge.kind {
         RefKind::Head => (theme.accent_foreground, theme.accent, theme.accent),
-        RefKind::LocalBranch => (theme.accent, theme.accent.alpha(0.12), theme.accent),
+        RefKind::LocalBranch => (palette.accent, palette.accent.alpha(0.12), palette.accent),
         RefKind::Remote => (theme.muted_foreground, theme.surface, theme.border_strong),
-        RefKind::Tag => (theme.warning, theme.warning.alpha(0.12), theme.warning),
+        RefKind::Tag => (palette.warning, palette.warning.alpha(0.12), palette.warning),
     };
     let clickable = matches!(badge.kind, RefKind::LocalBranch | RefKind::Remote);
     let (_, response) = ui

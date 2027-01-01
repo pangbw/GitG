@@ -181,3 +181,25 @@ fn tuning_touches_only_muted_foreground() {
         assert_eq!(tuned.disabled_opacity, original.disabled_opacity, "{name}");
     }
 }
+
+/// 提交状态行文字色按主题取：暗色保持验收值 #D4D4D4（对 #1F1F23 5.30:1）；
+/// 亮色走 muted_foreground（#56565E，对四张侧栏底 ≥5.3:1）。
+/// 回归钉：原先两主题都写死 #D4D4D4，对晴昼白底只有 1.48:1，近乎隐形。
+#[test]
+fn commit_status_color_is_theme_aware_and_passes_aa() {
+    let (light, dark) = crate::app::tuned_themes();
+    assert_eq!(hex8(commit_status_color(&dark)), 0xD4D4D4);
+    assert_eq!(hex8(commit_status_color(&light)), 0x56565E);
+    for (name, theme) in [("light", light), ("dark", dark)] {
+        for (index, bg) in sidebar_backgrounds(&theme).into_iter().enumerate() {
+            let ratio = contrast(commit_status_color(&theme), bg);
+            assert!(
+                ratio >= 4.5,
+                "{name} 底#{index}（#{:06X}）对比度 {ratio:.2}:1 < 4.5:1",
+                hex8(bg)
+            );
+        }
+    }
+    // 反例记录：写死的 #D4D4D4 对亮色 surface 本来就不过 AA。
+    assert!(contrast(Color::hex(0xd4d4d4), light.surface) < 2.0);
+}

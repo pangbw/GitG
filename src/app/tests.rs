@@ -1608,13 +1608,17 @@ fn pick_sync_bar_respects_priority_order() {
 
 #[test]
 fn sync_bar_texts_cover_reject_merge_and_rebase() {
-    let rejected = rejected_sync_text("main", Some(3));
+    let rejected = rejected_sync_text("main", Some(3), "origin");
     assert!(rejected.contains("推送被拒（非快进）"));
     assert!(rejected.contains("origin/main"));
     assert!(rejected.contains("3 个本地没有的提交"));
-    let rejected_unknown = rejected_sync_text("feature", None);
+    let rejected_unknown = rejected_sync_text("feature", None, "origin");
     assert!(rejected_unknown.contains("origin/feature"));
     assert!(rejected_unknown.contains("远端有新提交"));
+    // 远端名来自参数,不再写死 origin:upstream 在 fork 时报 fork/branch。
+    let rejected_fork = rejected_sync_text("main", Some(1), "fork");
+    assert!(rejected_fork.contains("fork/main"));
+    assert!(!rejected_fork.contains("origin"));
 
     let merge_conflicts = merge_sync_text("feature", "main", 2);
     assert!(merge_conflicts.contains("合并中 · feature → main"));
@@ -1841,20 +1845,93 @@ fn offscreen_conflict_merge_shows_sync_bar_and_autoselects_conflict() {
     ));
 
     for modal in [
-        Modal::FirstPush {
-            branch: "main".to_string(),
-            remote: "origin".to_string(),
+        Modal::AbortOp {
+            op: "变基".to_string(),
         },
-        Modal::AbortOp { rebasing: true },
         Modal::ContinueBlocked {
             conflicts: 1,
-            rebasing: false,
+            label: "继续合并".to_string(),
         },
     ] {
         app.view.modal = Some(modal);
         ctx.frame(&mut target, &mut app);
     }
     assert!(app.view.modal.is_some());
+
+    for session in &app.repos {
+        session.handle.shutdown();
+    }
+}
+
+/// D1 回归钉:模态框打开时 app 层不再把 Enter 劫持成「确认」。
+/// 确认按钮在对话框打开时被 focus_on_open 提名为默认焦点(Enter=确认仍成立);
+/// Shift+Tab 移到「取消」后 Enter 应取消而非确认——旧行为 take_key(Enter)
+/// 在按钮看到键之前就吞掉了它,焦点在取消上按 Enter 也会执行确认。
+#[test]
+fn offscreen_modal_enter_activates_focused_button_not_hijacked() {
+    let dir = repo_with_merge_conflict();
+    let mut app = GitGApp::default();
+    app.open_repo(dir.path()).unwrap();
+    let mut target = test_target();
+    let mut ctx = Context::new(Theme::dark());
+    wait_for(&mut ctx, &mut target, &mut app, |app| {
+        app.current().is_some_and(|s| {
+            s.snapshot
+                .as_ref()
+                .is_some_and(|snap| matches!(snap.op_state, RepoOpState::Merging { .. }))
+                && s.pending_meta.is_none()
+        })
+    });
+
+    // 取消路径:Shift+Tab 到「取消」,Enter 应取消,合并态保留。
+    app.view.modal = Some(Modal::AbortOp {
+        op: "合并".to_string(),
+    });
+    ctx.frame(&mut target, &mut app);
+    ctx.frame(&mut target, &mut app);
+    assert!(app.view.modal.is_some(), "对话框应先处于打开状态");
+    ctx.input.shift = true;
+    ctx.input.push_key(Key::Tab);
+    ctx.input.shift = false;
+    ctx.frame(&mut target, &mut app);
+    ctx.input.push_key(Key::Enter);
+    ctx.frame(&mut target, &mut app);
+    assert!(
+        app.view.modal.is_none(),
+        "Enter 应激活聚焦中的按钮(取消)并关闭对话框"
+    );
+    // 没走确认:事件静置后仍应是合并中。
+    for _ in 0..20 {
+        ctx.frame(&mut target, &mut app);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        app.current().is_some_and(|s| s
+            .snapshot
+            .as_ref()
+            .is_some_and(|snap| matches!(snap.op_state, RepoOpState::Merging { .. }))),
+        "取消后应仍在合并中(确认才会中止)"
+    );
+
+    // 确认路径:重开对话框,不动焦点,Enter 激活默认提名的确认按钮。
+    app.view.modal = Some(Modal::AbortOp {
+        op: "合并".to_string(),
+    });
+    ctx.frame(&mut target, &mut app);
+    ctx.frame(&mut target, &mut app);
+    ctx.input.push_key(Key::Enter);
+    ctx.frame(&mut target, &mut app);
+    assert!(
+        app.view.modal.is_none(),
+        "Enter 应激活默认聚焦的确认按钮(中止)"
+    );
+    wait_for(&mut ctx, &mut target, &mut app, |app| {
+        app.current().is_some_and(|s| {
+            s.snapshot
+                .as_ref()
+                .is_some_and(|snap| !matches!(snap.op_state, RepoOpState::Merging { .. }))
+        })
+    });
 
     for session in &app.repos {
         session.handle.shutdown();

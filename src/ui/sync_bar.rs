@@ -96,7 +96,7 @@ fn render_op_bar(
     ui: &mut Ui<'_>,
     text: &str,
     conflicts: usize,
-    rebasing: bool,
+    op_name: &str,
     continue_label: &str,
     view: &mut ViewState,
     action: &mut Option<SyncBarAction>,
@@ -117,27 +117,33 @@ fn render_op_bar(
                 if conflicts > 0 {
                     view.modal = Some(Modal::ContinueBlocked {
                         conflicts,
-                        rebasing,
+                        label: continue_label.to_string(),
                     });
                 } else {
                     *action = Some(SyncBarAction::Continue);
                 }
             }
             if ui.button("中止").small().outline().clicked() {
-                view.modal = Some(Modal::AbortOp { rebasing });
+                // 按实际操作命名(合并/变基/Cherry-pick/Revert),不再二选一。
+                view.modal = Some(Modal::AbortOp {
+                    op: op_name.to_string(),
+                });
             }
         });
 }
 
 fn render_rejected(
     ui: &mut Ui<'_>,
+    session: &RepoSession,
     branch: &str,
     remote_ahead: Option<usize>,
     view: &mut ViewState,
     action: &mut Option<SyncBarAction>,
 ) {
     let theme = ui.theme();
-    let text = rejected_sync_text(branch, remote_ahead);
+    // 拒绝条报真实远端名(upstream/branch 配置解析,回退 origin),与推送目标一致。
+    let remote = sync_target(session);
+    let text = rejected_sync_text(branch, remote_ahead, &remote);
     ui.row()
         .w_fill()
         .h(SYNC_BAR_HEIGHT)
@@ -188,7 +194,15 @@ pub fn render(
             conflicts,
         } => {
             let text = merge_sync_text(&source, &target, conflicts);
-            render_op_bar(ui, &text, conflicts, false, "继续合并", view, &mut action);
+            render_op_bar(
+                ui,
+                &text,
+                conflicts,
+                "合并",
+                "继续合并",
+                view,
+                &mut action,
+            );
         }
         SyncBarState::Rebase {
             source,
@@ -198,21 +212,35 @@ pub fn render(
             conflicts,
         } => {
             let text = rebase_sync_text(&source, &target, step, total, conflicts);
-            render_op_bar(ui, &text, conflicts, true, "继续变基", view, &mut action);
+            render_op_bar(
+                ui,
+                &text,
+                conflicts,
+                "变基",
+                "继续变基",
+                view,
+                &mut action,
+            );
         }
-        SyncBarState::OtherOp {
-            label,
-            conflicts,
-            rebasing,
-        } => {
+        SyncBarState::OtherOp { label, conflicts, .. } => {
             let text = format!("{label} · {}", conflict_status_text(conflicts));
-            render_op_bar(ui, &text, conflicts, rebasing, "继续", view, &mut action);
+            // 「Cherry-pick 中」→「Cherry-pick」:中止弹框按实际操作命名。
+            let op_name = label.trim_end_matches(" 中");
+            render_op_bar(
+                ui,
+                &text,
+                conflicts,
+                op_name,
+                "继续",
+                view,
+                &mut action,
+            );
         }
         SyncBarState::Rejected {
             branch,
             remote_ahead,
         } => {
-            render_rejected(ui, &branch, remote_ahead, view, &mut action);
+            render_rejected(ui, session, &branch, remote_ahead, view, &mut action);
         }
     }
     ui.separator();

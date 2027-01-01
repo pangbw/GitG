@@ -100,3 +100,40 @@ fn zero_value_falls_back_to_muted_foreground() {
         assert_eq!(stat_color(3, palette.danger, &theme), palette.danger);
     }
 }
+
+/// C2 修复的消费点钉扎:bar_b(工作树脏标/操作徽标/索引完成)、main_content(分支/Tag
+/// 徽章)、drawer(已暂存/未暂存/冲突胶囊、N 处冲突)、diff_view(处冲突、diff 过大横幅)
+/// 实际使用的行级色板组合,两主题 × 各自真实底全部 >= 4.5:1。
+#[test]
+fn status_consumers_pass_aa_on_their_actual_backgrounds() {
+    let (light, dark) = crate::app::tuned_themes();
+    for (name, theme) in [("light", light), ("dark", dark)] {
+        let p = RowPalette::for_theme(&theme);
+        let pairs = [
+            ("工作树脏标/处冲突 on surface", p.warning, theme.surface),
+            ("索引完成 on surface", p.success, theme.surface),
+            ("合并中/变基中徽标", p.warning, capsule_background(p.warning, &theme, 0.16)),
+            ("本地分支徽章", p.accent, capsule_background(p.accent, &theme, 0.12)),
+            ("Tag 徽章", p.warning, capsule_background(p.warning, &theme, 0.12)),
+            ("已暂存胶囊", p.accent, capsule_background(p.accent, &theme, 0.14)),
+            ("未暂存胶囊", p.warning, capsule_background(p.warning, &theme, 0.14)),
+            ("冲突胶囊", p.danger, capsule_background(p.danger, &theme, 0.14)),
+            ("diff 过大横幅", p.warning, capsule_background(p.warning, &theme, 0.14)),
+        ];
+        for (label, fg, bg) in pairs {
+            let ratio = contrast(fg, bg);
+            assert!(
+                ratio >= 4.5,
+                "{name} {label}:#{:06X} on #{:06X} = {ratio:.2}:1 < 4.5:1",
+                hex8(fg),
+                hex8(bg)
+            );
+        }
+    }
+    // 反例记录(C2 的病因):亮色全局 warning #D97706 压自带 0.16 底只有约 2.7:1。
+    let old = contrast(
+        Color::hex(0xd97706),
+        capsule_background(Color::hex(0xd97706), &light, 0.16),
+    );
+    assert!(old < 4.0, "亮色全局 warning 旧组合应为约 2.7:1,量到 {old:.2}");
+}

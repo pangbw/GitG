@@ -39,29 +39,17 @@ fn modal_content(modal: &Modal) -> ModalContent {
                 show_cancel: true,
             }
         }
-        Modal::AbortOp { rebasing } => ModalContent {
-            title: if *rebasing {
-                "中止变基".to_string()
-            } else {
-                "中止合并".to_string()
-            },
-            lines: vec!["将丢弃合并/变基带入的工作区改动并回到操作前的状态。".to_string()],
+        Modal::AbortOp { op } => ModalContent {
+            title: format!("中止{op}"),
+            lines: vec![format!("将丢弃{op}带入的工作区改动并回到操作前的状态。")],
             confirm: "中止",
             danger: true,
             show_cancel: true,
         },
-        Modal::ContinueBlocked {
-            conflicts,
-            rebasing,
-        } => ModalContent {
+        Modal::ContinueBlocked { conflicts, label } => ModalContent {
             title: format!("还有 {conflicts} 个冲突未解决"),
             lines: vec![format!(
-                "请先在外部编辑器解决冲突并标记已解决（暂存该文件），然后再点『{}』。",
-                if *rebasing {
-                    "继续变基"
-                } else {
-                    "继续合并"
-                }
+                "请先在外部编辑器解决冲突并标记已解决（暂存该文件），然后再点『{label}』。"
             )],
             confirm: "知道了",
             danger: false,
@@ -89,12 +77,16 @@ pub fn render(ui: &mut Ui<'_>, app: &mut GitGApp) {
                     if content.show_cancel && ui.button("取消").outline().clicked() {
                         action = Some(ModalAction::Cancel);
                     }
-                    let confirm_clicked = if content.danger {
-                        ui.button(content.confirm).danger().clicked()
+                    let confirm_response = if content.danger {
+                        ui.button(content.confirm).danger().response()
                     } else {
-                        ui.button(content.confirm).primary().clicked()
+                        ui.button(content.confirm).primary().response()
                     };
-                    if confirm_clicked {
+                    // 默认焦点提名给确认按钮:focus_on_open 只在打开的首次构建
+                    // 生效一次,之后 Tab 到「取消」不会被抢回。Enter 由聚焦按钮
+                    // 原生激活(app 层不再劫持,见 GitGApp::handle_keyboard)。
+                    ui.focus_on_open(&confirm_response);
+                    if confirm_response.clicked() {
                         action = Some(ModalAction::Confirm);
                     }
                 });

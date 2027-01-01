@@ -198,10 +198,11 @@ fn render_commit_area(
                 None => ("正在读取仓库…".to_string(), false),
             };
             // gtask_fb370a6d33 也修这行：muted（#A1A1AA）对 #1F1F23 只有 3.07:1，AA 要 4.5。
-            // 直写 #D4D4D4 = 5.30:1，留 18% 余量（#C4C4C4 4.50 骑线，子像素抗锯齿会拉下线）。
+            // 暗色直写 #D4D4D4 = 5.30:1（验收值）；亮色走 commit_status_color
+            // （原先两主题都写死 #D4D4D4，对晴昼白底只有 1.48:1，近乎隐形）。
             ui.text(status)
                 .text_sm()
-                .text_color(Color::hex(0xd4d4d4))
+                .text_color(commit_status_color(&theme))
                 .truncate()
                 .w_fill();
 
@@ -221,6 +222,20 @@ fn render_commit_area(
                 let _ = try_submit_commit(view, snapshot, handle);
             }
         });
+}
+
+/// 提交状态行（「已暂存 N 个文件」/禁用原因）的文字色，按主题取：
+/// - 暗色：`#D4D4D4`，对 `#1F1F23` 5.30:1（gtask_fb370a6d33 验收值；
+///   `#C4C4C4` 只有 4.50 骑线，子像素抗锯齿会拉下线）。
+/// - 亮色：`theme.muted_foreground`（#56565E），对白色 surface ≥5.3:1
+///   （`muted_foreground_beats_5_3_on_every_sidebar_background` 钉住）。
+///   原先两主题都写死 #D4D4D4，对 #FFFFFF 只有 1.48:1，晴昼下近乎隐形。
+pub fn commit_status_color(theme: &Theme) -> Color {
+    if theme.is_dark() {
+        Color::hex(0xd4d4d4)
+    } else {
+        theme.muted_foreground
+    }
 }
 
 /// 禁用态提交按钮的两色：(底色, 文字色)。
