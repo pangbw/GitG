@@ -3104,6 +3104,15 @@ mod tests {
         fs::write(path, content).unwrap();
     }
 
+    /// 读回文件并统一换行符为 LF（G：Windows 上 git checkout / merge 会按
+    /// `core.autocrlf=true` 把 LF 写成 CRLF，测试断言先归一再比，
+    /// Windows 与 WSL 都能过；只动测试夹具，不动生产语义）。
+    fn read_file_lf(path: PathBuf) -> String {
+        fs::read_to_string(path)
+            .unwrap()
+            .replace("\r\n", "\n")
+    }
+
     fn commit_all(repo: &Repository, message: &str) -> Oid {
         let mut index = repo.index().unwrap();
         index
@@ -5350,7 +5359,7 @@ mod tests {
             .unwrap();
         assert_eq!(head_oid(&fixture.repo_b), a2);
         assert_eq!(
-            fs::read_to_string(fixture.b_dir.join("update.txt")).unwrap(),
+            read_file_lf(fixture.b_dir.join("update.txt")),
             "v2\n"
         );
         assert!(progress.iter().any(|item| item.op == SyncOp::Pull));
@@ -5397,11 +5406,11 @@ mod tests {
         assert_eq!(rows[0].parents[0], b_local.to_string());
         assert_eq!(rows[0].parents[1], a_remote.to_string());
         assert_eq!(
-            fs::read_to_string(fixture.b_dir.join("a.txt")).unwrap(),
+            read_file_lf(fixture.b_dir.join("a.txt")),
             "a\n"
         );
         assert_eq!(
-            fs::read_to_string(fixture.b_dir.join("b.txt")).unwrap(),
+            read_file_lf(fixture.b_dir.join("b.txt")),
             "b\n"
         );
 
@@ -5451,7 +5460,7 @@ mod tests {
         assert_eq!(rows[0].parents.len(), 2);
         assert_eq!(rows[0].parents[0], b_before.to_string());
         assert_eq!(
-            fs::read_to_string(fixture.b_dir.join("conflict.txt")).unwrap(),
+            read_file_lf(fixture.b_dir.join("conflict.txt")),
             "resolved\n"
         );
     }
@@ -5490,7 +5499,7 @@ mod tests {
         let rows = engine_b.graph(5, 0).unwrap().commits;
         assert_eq!(rows[0].hash, b_before.to_string());
         assert_eq!(
-            fs::read_to_string(fixture.b_dir.join("base.txt")).unwrap(),
+            read_file_lf(fixture.b_dir.join("base.txt")),
             "local\n"
         );
     }
@@ -5516,11 +5525,11 @@ mod tests {
         assert_eq!(rows[0].parents.len(), 1);
         assert_eq!(rows[0].parents[0], a_remote.to_string());
         assert_eq!(
-            fs::read_to_string(fixture.b_dir.join("a.txt")).unwrap(),
+            read_file_lf(fixture.b_dir.join("a.txt")),
             "a\n"
         );
         assert_eq!(
-            fs::read_to_string(fixture.b_dir.join("b.txt")).unwrap(),
+            read_file_lf(fixture.b_dir.join("b.txt")),
             "b\n"
         );
 
@@ -5569,7 +5578,7 @@ mod tests {
             b_before.to_string()
         );
         assert_eq!(
-            fs::read_to_string(fixture.b_dir.join("base.txt")).unwrap(),
+            read_file_lf(fixture.b_dir.join("base.txt")),
             "local\n"
         );
 
@@ -5587,7 +5596,7 @@ mod tests {
         assert_eq!(rows[0].parents.len(), 1);
         assert_eq!(rows[0].parents[0], a_remote.to_string());
         assert_eq!(
-            fs::read_to_string(fixture.b_dir.join("base.txt")).unwrap(),
+            read_file_lf(fixture.b_dir.join("base.txt")),
             "resolved\n"
         );
         assert!(
@@ -5623,22 +5632,22 @@ mod tests {
 
         let mut engine = Git2Engine::open(dir.path()).unwrap();
         assert_eq!(
-            fs::read_to_string(dir.path().join("shared.txt")).unwrap(),
+            read_file_lf(dir.path().join("shared.txt")),
             "base\n"
         );
         assert!(!dir.path().join("b.txt").exists());
         engine.checkout_branch("b").unwrap();
         assert_eq!(
-            fs::read_to_string(dir.path().join("shared.txt")).unwrap(),
+            read_file_lf(dir.path().join("shared.txt")),
             "b\n"
         );
         assert_eq!(
-            fs::read_to_string(dir.path().join("b.txt")).unwrap(),
+            read_file_lf(dir.path().join("b.txt")),
             "b only\n"
         );
         engine.checkout_branch(&main_branch).unwrap();
         assert_eq!(
-            fs::read_to_string(dir.path().join("shared.txt")).unwrap(),
+            read_file_lf(dir.path().join("shared.txt")),
             "base\n"
         );
         assert!(!dir.path().join("b.txt").exists());
@@ -5646,7 +5655,7 @@ mod tests {
         let err = engine.checkout_branch("b").unwrap_err();
         assert!(!err.user_message.is_empty());
         assert_eq!(
-            fs::read_to_string(dir.path().join("shared.txt")).unwrap(),
+            read_file_lf(dir.path().join("shared.txt")),
             "dirty\n"
         );
         assert_eq!(

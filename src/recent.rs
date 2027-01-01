@@ -150,6 +150,12 @@ mod tests {
         save_recent(&file, &list).unwrap();
         assert_eq!(load_recent(&file), list);
         let raw = std::fs::read_to_string(&file).unwrap();
-        assert_eq!(raw, "/tmp/first\n/tmp/second\n/tmp/third\n");
+        // G：Windows 上 PathBuf::join 用 `\`，p() 造的 `/tmp/...` 会写成
+        // `/tmp\first`；期望路径用 PathBuf 组装再比对，两平台都过。
+        let expected = list
+            .iter()
+            .map(|path| format!("{}\n", path.display()))
+            .collect::<String>();
+        assert_eq!(raw, expected);
     }
 }
