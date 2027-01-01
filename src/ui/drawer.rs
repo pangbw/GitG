@@ -4,6 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use cpui::{Align, Color, CursorIcon, Style, Theme, Ui};
 
 use super::diff_view;
+use super::row_style::render_stats_pair;
 use crate::app::{
     CurrentObject, ListSection, RepoSession, ViewState, diff_area_for_section, diff_key_for_change,
     diff_key_for_commit, relative_time,
@@ -204,12 +205,7 @@ fn render_detail_bar(ui: &mut Ui<'_>, session: &RepoSession, view: &mut ViewStat
                             .truncate()
                             .w(130.0)
                             .text_align(Align::End);
-                        ui.text(format!("+{}", detail.additions))
-                            .text_sm()
-                            .text_color(theme.success);
-                        ui.text(format!("−{}", detail.deletions))
-                            .text_sm()
-                            .text_color(theme.danger);
+                        render_stats_pair(ui, &theme, detail.additions, detail.deletions);
                     } else {
                         ui.text("加载中…").text_sm().muted().w_fill();
                     }
@@ -248,12 +244,7 @@ fn render_detail_bar(ui: &mut Ui<'_>, session: &RepoSession, view: &mut ViewStat
                             ui.text("无内容改动").text_sm().muted();
                         }
                         Some(diff) => {
-                            ui.text(format!("+{}", diff.additions))
-                                .text_sm()
-                                .text_color(theme.success);
-                            ui.text(format!("−{}", diff.deletions))
-                                .text_sm()
-                                .text_color(theme.danger);
+                            render_stats_pair(ui, &theme, diff.additions, diff.deletions);
                         }
                         None => {
                             ui.text("加载中…").text_sm().muted();
@@ -408,7 +399,7 @@ fn render_commit_file_row(
     } else {
         theme.surface
     };
-    let color = diff_view::entry_color(&file.kind, theme);
+    let color = super::row_style::status_color(&file.kind, theme);
     let (_, response) = ui
         .container(
             Style::row()
@@ -447,13 +438,8 @@ fn render_commit_file_row(
                         .unwrap_or_else(|| file.path.to_string_lossy().into_owned());
                     ui.text(name).text_sm().truncate();
                 });
-            ui.row().gap(4.0).items_center().children(|ui| {
-                ui.text(format!("+{}", file.additions))
-                    .text_sm()
-                    .text_color(theme.success);
-                ui.text(format!("−{}", file.deletions))
-                    .text_sm()
-                    .text_color(theme.danger);
+            ui.row().gap(6.0).items_center().children(|ui| {
+                render_stats_pair(ui, theme, file.additions, file.deletions);
             });
         });
     response.clicked()

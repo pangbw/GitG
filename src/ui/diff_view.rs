@@ -5,6 +5,8 @@ use cpui::{Align, Color, IconName, Rect, Sizing, Style, Theme, Ui};
 use crate::app::DiffMode;
 use crate::git::types::{DiffArea, DiffLine, DiffLineKind, EntryKind, FileDiff, Hunk};
 
+use super::row_style::render_stats_pair;
+
 const LINE_NUMBER_WIDTH: f32 = 46.0;
 const MARKER_WIDTH: f32 = 22.0;
 const SPLIT_LINE_NUMBER_WIDTH: f32 = 40.0;
@@ -443,12 +445,7 @@ fn render_stats(
             ui.text("无内容改动").text_sm().muted();
         }
         Some(diff) => {
-            ui.text(format!("+{}", diff.additions))
-                .text_sm()
-                .text_color(theme.success);
-            ui.text(format!("−{}", diff.deletions))
-                .text_sm()
-                .text_color(theme.danger);
+            render_stats_pair(ui, theme, diff.additions, diff.deletions);
         }
     }
 }

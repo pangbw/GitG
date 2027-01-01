@@ -9,6 +9,8 @@ use crate::app::{
 use crate::git::types::{DiffArea, EntryKind, FileStat, Snapshot};
 use crate::git::worker::RepoHandle;
 
+use super::row_style::{RowPalette, render_stats_pair};
+
 enum RowAction {
     Stage(std::path::PathBuf),
     Unstage(std::path::PathBuf),
@@ -400,22 +402,7 @@ fn render_row(
                         } else {
                             if let Some(stat) = stat_for_row(file_stats, row) {
                                 // 为 0 的一项也显示，但用弱化色，避免误以为没有统计。
-                                let add_color = if stat.additions > 0 {
-                                    theme.success
-                                } else {
-                                    theme.muted_foreground
-                                };
-                                let del_color = if stat.deletions > 0 {
-                                    theme.danger
-                                } else {
-                                    theme.muted_foreground
-                                };
-                                ui.text(format!("+{}", stat.additions))
-                                    .text_sm()
-                                    .text_color(add_color);
-                                ui.text(format!("−{}", stat.deletions))
-                                    .text_sm()
-                                    .text_color(del_color);
+                                render_stats_pair(ui, &theme, stat.additions, stat.deletions);
                             }
                             ui.text(row.letter())
                                 .text_sm()
@@ -477,13 +464,10 @@ fn file_icon(row: &Row) -> IconName {
 }
 
 fn status_color(row: &Row, theme: &Theme) -> Color {
+    let palette = RowPalette::for_theme(theme);
     match &row.kind {
-        RowKind::Conflict => theme.danger,
-        RowKind::Change(EntryKind::New) => theme.success,
-        RowKind::Change(EntryKind::Modified) => theme.warning,
-        RowKind::Change(EntryKind::Deleted) => theme.danger,
-        RowKind::Change(EntryKind::Renamed) => theme.accent,
-        RowKind::Change(EntryKind::Typechange) => theme.warning,
+        RowKind::Conflict => palette.danger,
+        RowKind::Change(kind) => super::row_style::status_color(kind, theme),
     }
 }
 

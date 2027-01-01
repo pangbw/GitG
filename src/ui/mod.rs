@@ -3,6 +3,7 @@ mod diff_view;
 mod drawer;
 mod main_content;
 mod modal;
+pub mod row_style;
 mod sidebar;
 mod sync_bar;
 
