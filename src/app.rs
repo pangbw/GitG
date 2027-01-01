@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use cpui::{App, Appearance, Key, Shortcut, Theme, Ui};
+use cpui::{App, Appearance, Color, Key, Shortcut, Theme, Ui};
 
 use crate::git::types::{
     CommitDetail, DiffArea, EntryKind, FileDiff, FileStat, GraphRow, HeadState, Job, JobState,
@@ -1151,7 +1151,11 @@ impl GitGApp {
     /// 当选中的主题变化时将其应用到 CPUI。
     fn apply_theme(&mut self, ui: &mut Ui<'_>) {
         if self.applied_theme != Some(self.view.theme) {
-            ui.set_themes(Theme::light(), Theme::dark());
+            // 与 main.rs 的 Options::themes 共用同一份定制主题：首帧若直接
+            // set_themes(Theme::light(), Theme::dark()) 会把启动时调好的
+            // muted_foreground / disabled_opacity 重置回 CPUI 默认。
+            let (light, dark) = tuned_themes();
+            ui.set_themes(light, dark);
             ui.set_appearance(self.view.theme.appearance());
             self.applied_theme = Some(self.view.theme);
         }
@@ -2380,6 +2384,35 @@ impl App for GitGApp {
             }
         }
     }
+}
+
+/// 两个内置主题（亮、暗）的 GitG 定制版本：`Options::themes` 与
+/// `apply_theme` 首帧共用同一份，避免首帧 `set_themes` 把启动时调好的
+/// 主题重置回 CPUI 默认（gtask_4658822919 底座必修，与 disabled_opacity
+/// A/B 之谜同因）。
+///
+/// 定制点只有一个 token：`muted_foreground`（暗 `#A1A1AA` -> `#B4B4BD`、
+/// 亮 `#6D6D76` -> `#56565E`），让侧栏次要文字在四张底
+/// （surface / hover / 选中 / 选中+hover）上全部 >= 5.3:1，
+/// 且暗色 muted 对 surface <= 9:1 保留主次层级。其余颜色一律不动。
+///
+/// 亮色比设计稿的 `#57575F` 深一档：`#57575F` 对选中+hover 底
+/// （`surface mix accent 0.22` = `#CFDDFB`）只有 5.23:1，差 0.07 到不了
+/// 验收线；`#56565E` 四张底 5.31–7.27 全过（已与设计对齐）。
+///
+/// `disabled_opacity` 保持 CPUI 默认 0.5：`main.rs` 的 `tune_theme` 曾试图
+/// 提到 0.7，但一直被首帧重置吃掉、从未生效；禁用提交按钮已改自绘
+/// （`disabled_commit_button_colors`），0.5 正是验收过的 `#2D518D` 底色的来源。
+pub fn tuned_themes() -> (Theme, Theme) {
+    let light = Theme {
+        muted_foreground: Color::hex(0x56565E),
+        ..Theme::light()
+    };
+    let dark = Theme {
+        muted_foreground: Color::hex(0xB4B4BD),
+        ..Theme::dark()
+    };
+    (light, dark)
 }
 
 fn row_matches(row: &Row, key: &RowKey) -> bool {
