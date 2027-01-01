@@ -709,6 +709,110 @@ fn render_index_indicator(ui: &mut Ui<'_>, session: &RepoSession) {
 mod tests {
     use super::*;
 
+    /// 从 snapshot.head 构造一个带 ahead/behind 的 HeadState。
+    fn normal_head(ahead: Option<usize>, behind: Option<usize>) -> HeadState {
+        HeadState::Normal {
+            branch: "main".to_string(),
+            oid: "abc123".to_string(),
+            ahead,
+            behind,
+        }
+    }
+
+    fn fetch_progress(percent: Option<u8>) -> SyncProgress {
+        SyncProgress {
+            op: SyncOp::Fetch,
+            stage: "counting".to_string(),
+            done: 3,
+            total: Some(10),
+            percent,
+        }
+    }
+
+    /// 同步按钮百分比只属于正在跑的那个操作（gtask_29e6729e5e）。
+    #[test]
+    fn sync_button_percent_follows_the_running_op() {
+        // 非 syncing -> None（指示器不再喂百分比）。
+        assert_eq!(sync_button_percent(None, SyncOp::Fetch, None), None);
+        // 在跑但不是这个操作 -> None。
+        assert_eq!(
+            sync_button_percent(
+                Some(SyncOp::Fetch),
+                SyncOp::Pull,
+                Some(&fetch_progress(Some(30)))
+            ),
+            None
+        );
+        // fetch + 30% -> Some(30)。
+        assert_eq!(
+            sync_button_percent(
+                Some(SyncOp::Fetch),
+                SyncOp::Fetch,
+                Some(&fetch_progress(Some(30)))
+            ),
+            Some(30)
+        );
+        // 进度事件没带百分比 -> None。
+        assert_eq!(
+            sync_button_percent(
+                Some(SyncOp::Push),
+                SyncOp::Push,
+                Some(&fetch_progress(None))
+            ),
+            None
+        );
+    }
+
+    /// 拉取按钮悬停提示的文案矩阵（gtask_f2540bf3f6）。
+    #[test]
+    fn pull_tooltip_covers_every_branch() {
+        let head = normal_head(Some(2), Some(7));
+        // 可点且落后 >= 1：带落后数。
+        assert_eq!(
+            pull_tooltip(Some(&head), true, false, None),
+            "拉取 · 落后 7 个提交"
+        );
+        // 可点且落后 == Some(0)：保持原文案，不写「落后 0」。
+        let up_to_date = normal_head(Some(0), Some(0));
+        assert_eq!(
+            pull_tooltip(Some(&up_to_date), true, false, None),
+            "拉取（选择策略）"
+        );
+        // behind None（无上游/快照未到）：保持原文案。
+        let no_upstream = normal_head(None, None);
+        assert_eq!(
+            pull_tooltip(Some(&no_upstream), true, false, None),
+            "拉取（选择策略）"
+        );
+        // 游离 HEAD / 快照未到（None）：保持原文案。
+        let detached = HeadState::Detached {
+            oid: "abc123".to_string(),
+        };
+        assert_eq!(
+            pull_tooltip(Some(&detached), true, false, None),
+            "拉取（选择策略）"
+        );
+        assert_eq!(pull_tooltip(None, true, false, None), "拉取（选择策略）");
+        // worker 断连：只说原因，不带落后数。
+        assert_eq!(
+            pull_tooltip(Some(&head), false, true, None),
+            "仓库连接已断开"
+        );
+        // 同步中：按当前操作说原因，不带落后数。
+        assert_eq!(
+            pull_tooltip(Some(&head), false, false, Some(SyncOp::Fetch)),
+            "正在抓取…"
+        );
+        assert_eq!(
+            pull_tooltip(Some(&head), false, false, Some(SyncOp::Pull)),
+            "正在拉取…"
+        );
+        assert_eq!(
+            pull_tooltip(Some(&head), false, false, Some(SyncOp::Push)),
+            "正在推送…"
+        );
+    }
+
     fn worktree(
         branch: Option<&str>,
         detached: bool,
