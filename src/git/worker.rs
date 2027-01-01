@@ -402,6 +402,11 @@ impl RepoHandle {
         id
     }
 
+    /// 请求 worker 退出。**契约(B1)**:命令边界生效,不抢占——飞行中的
+    /// libgit2 操作(网络/凭据弹窗)跑完才退出;不 join 线程(UI 不阻塞)。
+    /// 测试里要等 TempDir 删除前 worker 放手,用 `is_closed()` 轮询
+    /// (见 worker/tests.rs 的 wait_until 模式),否则 Windows 上目录删除
+    /// 可能因文件句柄未释放而静默失败,%TEMP% 泄漏堆积。
     pub fn shutdown(&self) {
         self.send(Cmd::Shutdown);
     }
@@ -696,7 +701,10 @@ fn panic_message(payload: Box<dyn Any + Send>) -> String {
 }
 
 fn stale(generation: u64, latest: u64) -> bool {
-    generation < latest
+    // m3:与 UI 侧 EventRx::is_stale 同一判据(!=)。gen 只增不减(u64 回绕在
+    // 实际寿命内不可达,见 GenCounters 注释);旧版 worker 侧用 <、UI 侧用
+    // !=,回绕后两侧对「谁陈旧」给出相反答案,白算一轮。
+    generation != latest
 }
 
 fn compute_meta<E: GitEngine>(engine: &mut E) -> Result<RepoMeta, GitError> {
@@ -754,8 +762,19 @@ fn handle_write<E: GitEngine>(
         result: result.clone(),
     });
     if result.is_ok() {
-        refresh_snapshot(engine, ctx);
-        refresh_meta(engine, ctx);
+        // B1:通道已关(UI 关闭了仓库)就跳过收尾刷新——事件没人收,旧行为
+        // 还会白跑一轮 libgit2 的 snapshot+meta。
+        //
+        // B2(时序契约,记录在案):收尾刷新与 UI 侧存在「盖戳竞态」——UI 处理
+        // OpFinished 时会 request_meta,若 worker 的 refresh_meta 在那之后才读
+        // latest,同一 gen 的 Meta 会双发双收(UI 的 != 过滤无法区分自动刷新与
+        // 显式请求)。结局是幂等重复应用或旧结果被丢弃后靠重请求自愈,无用户
+        // 可见错误;每次成功写操作后系统性发生但代价一轮 libgit2 读取。改成
+        // 单一真源(由 UI 统一请求)需动事件协议,权衡记录见 REVIEW-2027-01-02.md。
+        if !ctx.event_closed.load(Ordering::SeqCst) {
+            refresh_snapshot(engine, ctx);
+            refresh_meta(engine, ctx);
+        }
     }
 }
 

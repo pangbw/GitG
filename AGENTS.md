@@ -7,7 +7,7 @@ Rust + CPUI（纯 CPU 渲染）桌面 Git GUI，基于 git2。仓库文档、注
 ```bash
 mise exec -- cargo build            # 要求 0 warning
 mise exec -- cargo clippy --all-targets
-mise exec -- cargo test             # 全套 172 个测试
+mise exec -- cargo test             # 全套 188 个测试(1.89.0 与系统工具链均绿)
 mise exec -- cargo test <名称过滤>   # 单个测试
 mise exec -- cargo run -- /path/to/repo
 ```

@@ -588,6 +588,53 @@ pub fn pull_tooltip(
     "拉取（选择策略）".to_string()
 }
 
+/// 抓取按钮悬停提示:与 pull_tooltip 同口径——禁用时给原因,
+/// 不再恒显「抓取远程更新」让用户猜点击为什么被吞。
+pub fn fetch_tooltip(
+    can_sync: bool,
+    worker_dead: bool,
+    syncing_op: Option<SyncOp>,
+) -> String {
+    if worker_dead {
+        return "仓库连接已断开".to_string();
+    }
+    if !can_sync {
+        return match syncing_op {
+            Some(SyncOp::Fetch) => "正在抓取…".to_string(),
+            Some(SyncOp::Pull) => "正在拉取…".to_string(),
+            Some(SyncOp::Push) => "正在推送…".to_string(),
+            None => "正在同步…".to_string(),
+        };
+    }
+    "抓取远程更新".to_string()
+}
+
+/// 推送按钮悬停提示:与 pull_tooltip 同口径。detached/无提交的
+/// 文案与引擎推送错误原文一致(git2_engine 的 push 分派)。
+pub fn push_tooltip(
+    head: Option<&HeadState>,
+    can_sync: bool,
+    worker_dead: bool,
+    syncing_op: Option<SyncOp>,
+) -> String {
+    if worker_dead {
+        return "仓库连接已断开".to_string();
+    }
+    if !can_sync {
+        return match syncing_op {
+            Some(SyncOp::Push) => "正在推送…".to_string(),
+            Some(SyncOp::Fetch) => "正在抓取…".to_string(),
+            Some(SyncOp::Pull) => "正在拉取…".to_string(),
+            None => "正在同步…".to_string(),
+        };
+    }
+    match head {
+        Some(HeadState::Normal { .. }) => "推送当前分支".to_string(),
+        Some(HeadState::Detached { .. }) => "detached HEAD 不能推送，请先切换到本地分支".to_string(),
+        _ => "还没有提交，先提交后再推送".to_string(),
+    }
+}
+
 fn render_sync_controls(
     ui: &mut Ui<'_>,
     session: &RepoSession,
@@ -613,7 +660,7 @@ fn render_sync_controls(
         can_sync,
         loading_fetch,
         if loading_fetch { fetch_percent } else { None },
-        "抓取远程更新",
+        &fetch_tooltip(can_sync, session.worker_dead, session.syncing_op),
     );
     if fetch.clicked() && can_sync {
         actions.push(BarAction::SyncFetch);
@@ -672,7 +719,7 @@ fn render_sync_controls(
         push_enabled,
         loading_push,
         if loading_push { push_percent } else { None },
-        "推送当前分支",
+        &push_tooltip(head, can_sync, session.worker_dead, session.syncing_op),
     );
     if push.clicked() && push_enabled {
         actions.push(BarAction::SyncPush);

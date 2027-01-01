@@ -27,17 +27,26 @@ fn conflict_status_text(conflicts: usize) -> String {
 
 fn render_progress(ui: &mut Ui<'_>, session: &RepoSession, progress: &SyncBarProgress) {
     let theme = ui.theme();
-    let action_label = match progress.op {
-        Some(SyncOp::Fetch) => "抓取",
-        Some(SyncOp::Pull) => "拉取",
-        Some(SyncOp::Push) => "推送",
-        None => "同步",
+    // 本地操作(检出/合并/变基/继续/中止)不再被标成「同步 origin」:
+    // 有描述用描述、无远端目标;网络操作照旧显示操作名 + 真实远端。
+    let (action_label, target) = match progress.op {
+        Some(SyncOp::Fetch) => ("抓取".to_string(), Some(sync_target(session))),
+        Some(SyncOp::Pull) => ("拉取".to_string(), Some(sync_target(session))),
+        Some(SyncOp::Push) => ("推送".to_string(), Some(sync_target(session))),
+        None => (
+            session
+                .syncing_desc
+                .clone()
+                .unwrap_or_else(|| "同步".to_string()),
+            None,
+        ),
     };
-    let target = sync_target(session);
     // 复核用的证据：同步条上的目标、阶段与计数都打一行，截图脚本据此断言文案。
     if std::env::var_os("GITG_TRACE_TOAST").is_some() {
         eprintln!(
-            "[gitg] sync bar target={target} op={action_label} stage={:?} done={:?} total={:?}",
+            "[gitg] sync bar target={:?} op={} stage={:?} done={:?} total={:?}",
+            target,
+            action_label,
             progress.stage, progress.done, progress.total
         );
     }
@@ -53,7 +62,9 @@ fn render_progress(ui: &mut Ui<'_>, session: &RepoSession, progress: &SyncBarPro
         .children(|ui| {
             ui.spinner().size(12.0);
             ui.text(action_label).text_sm().font_medium();
-            ui.text(target).text_sm().muted();
+            if let Some(target) = &target {
+                ui.text(target).text_sm().muted();
+            }
             if let Some(stage) = &progress.stage {
                 ui.text(stage).text_sm().muted().truncate();
             }

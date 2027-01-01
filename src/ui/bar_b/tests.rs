@@ -235,3 +235,38 @@ fn op_state_label_formats_each_variant() {
         Some("Revert 中")
     );
 }
+
+/// UX#10:推送/抓取的禁用态 tooltip 给原因,与 pull_tooltip 同口径——
+/// 旧行为恒显「推送当前分支」「抓取远程更新」,点击被吞时用户拿不到解释。
+#[test]
+fn push_and_fetch_tooltips_explain_disabled_state() {
+    let detached = HeadState::Detached {
+        oid: "abc123".to_string(),
+    };
+    assert_eq!(
+        push_tooltip(Some(&detached), true, false, None),
+        "detached HEAD 不能推送，请先切换到本地分支"
+    );
+    assert_eq!(
+        push_tooltip(None, true, false, None),
+        "还没有提交，先提交后再推送"
+    );
+    assert_eq!(
+        push_tooltip(Some(&normal_head(None, None)), true, false, None),
+        "推送当前分支"
+    );
+    assert_eq!(
+        push_tooltip(None, false, false, Some(SyncOp::Push)),
+        "正在推送…"
+    );
+    assert_eq!(
+        push_tooltip(None, false, true, None),
+        "仓库连接已断开"
+    );
+    assert_eq!(
+        fetch_tooltip(false, false, Some(SyncOp::Pull)),
+        "正在拉取…"
+    );
+    assert_eq!(fetch_tooltip(true, true, None), "仓库连接已断开");
+    assert_eq!(fetch_tooltip(true, false, None), "抓取远程更新");
+}

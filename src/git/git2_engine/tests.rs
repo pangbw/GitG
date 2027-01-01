@@ -18,7 +18,7 @@ fn find_entry<'a>(snapshot: &'a Snapshot, path: &str) -> &'a FileStatus {
     snapshot
         .entries
         .iter()
-        .find(|entry| entry.path == *path)
+        .find(|entry| entry.path == Path::new(path))
         .expect("expected file status entry")
 }
 
@@ -1386,7 +1386,7 @@ fn commit_detail_covers_renames_adds_deletes_binary_and_message() {
     let old_file = root_detail
         .files
         .iter()
-        .find(|file| file.path == *"old.txt")
+        .find(|file| file.path == Path::new("old.txt"))
         .unwrap();
     assert_eq!(old_file.additions, 2);
     assert_eq!(old_file.deletions, 0);
@@ -1423,7 +1423,7 @@ fn commit_detail_covers_renames_adds_deletes_binary_and_message() {
     let renamed = detail
         .files
         .iter()
-        .find(|file| file.path == *"new.txt")
+        .find(|file| file.path == Path::new("new.txt"))
         .unwrap();
     assert_eq!(renamed.kind, EntryKind::Renamed);
     assert_eq!(renamed.old_path, Some(PathBuf::from("old.txt")));
@@ -1433,7 +1433,7 @@ fn commit_detail_covers_renames_adds_deletes_binary_and_message() {
     let added = detail
         .files
         .iter()
-        .find(|file| file.path == *"added.txt")
+        .find(|file| file.path == Path::new("added.txt"))
         .unwrap();
     assert_eq!(added.kind, EntryKind::New);
     assert_eq!(added.additions, 3);
@@ -1441,7 +1441,7 @@ fn commit_detail_covers_renames_adds_deletes_binary_and_message() {
     let deleted = detail
         .files
         .iter()
-        .find(|file| file.path == *"remove_me.txt")
+        .find(|file| file.path == Path::new("remove_me.txt"))
         .unwrap();
     assert_eq!(deleted.kind, EntryKind::Deleted);
     assert_eq!(deleted.deletions, 1);
@@ -1449,7 +1449,7 @@ fn commit_detail_covers_renames_adds_deletes_binary_and_message() {
     let binary = detail
         .files
         .iter()
-        .find(|file| file.path == *"binary.bin")
+        .find(|file| file.path == Path::new("binary.bin"))
         .unwrap();
     assert_eq!(binary.additions, 0);
     assert_eq!(binary.deletions, 0);
@@ -1848,7 +1848,7 @@ fn stats_counts_staged_unstaged_untracked_binary_and_rename() {
     let find = |path: &str, area: DiffArea| -> Option<(u32, u32)> {
         stats
             .iter()
-            .find(|stat| stat.path == *path && stat.area == area)
+            .find(|stat| stat.path == Path::new(path) && stat.area == area)
             .map(|stat| (stat.additions, stat.deletions))
     };
 
@@ -1925,7 +1925,7 @@ fn snapshot_conflicts_and_entries_are_from_same_index_read() {
     assert!(
         stats
             .iter()
-            .all(|stat| stat.path != *"conflict.txt")
+            .all(|stat| stat.path != Path::new("conflict.txt"))
     );
 }
 
@@ -2326,7 +2326,7 @@ fn pull_merge_handles_clean_merge_and_conflict_continue() {
         snapshot
             .entries
             .iter()
-            .any(|entry| entry.path == *"conflict.txt" && entry.conflict)
+            .any(|entry| entry.path == Path::new("conflict.txt") && entry.conflict)
     );
     match engine_b.op_state().unwrap() {
         RepoOpState::Merging { source, target } => {
@@ -3376,4 +3376,20 @@ fn checkout_branch_rejects_branch_checked_out_in_another_worktree() {
     // 未被占用的分支仍可正常切换。
     engine.checkout_branch("free").unwrap();
     assert_eq!(repo.head().unwrap().shorthand().unwrap(), "free");
+}
+
+/// D3:open 走 discover——从仓库子目录打开能找到所在仓库,
+/// 不再误报「不是一个 Git 仓库」;workdir 指向仓库根。
+#[test]
+fn open_from_subdirectory_discovers_enclosing_repo() {
+    let dir = init_repo().0;
+    let sub = dir.path().join("nested").join("deeper");
+    fs::create_dir_all(&sub).unwrap();
+    let engine = Git2Engine::open(&sub).expect("子目录应 discover 到父仓库");
+    assert_eq!(
+        engine.workdir.file_name(),
+        dir.path().file_name(),
+        "workdir 应指向仓库根:{:?}",
+        engine.workdir
+    );
 }

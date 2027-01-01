@@ -202,6 +202,18 @@ fn settle_snapshot(ctx: &mut Context, target: &mut Offscreen, app: &mut GitGApp)
     panic!("snapshot did not arrive in time");
 }
 
+/// B1 契约:shutdown 非抢占(命令边界生效、不 join)。发完 shutdown 立刻让
+/// TempDir drop 会与仍持有文件句柄的 worker 竞态——Windows 上目录删除可能
+/// 静默失败,%TEMP% 泄漏堆积(QA m6)。轮询等 worker 真正退出再放夹具。
+fn wait_worker_exit(session: &RepoSession) {
+    for _ in 0..500 {
+        if session.events.is_disconnected() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn auto_zoom_compensates_only_when_nothing_was_requested() {
     // Windows 200%：不补偿就 2× 排版挤掉左栏。
@@ -502,7 +514,7 @@ fn offscreen_sidebar_requests_and_uses_file_stats() {
     let find = |path: &str, area: DiffArea| -> Option<(u32, u32)> {
         stats
             .iter()
-            .find(|stat| stat.path == *path && stat.area == area)
+            .find(|stat| stat.path == Path::new(path) && stat.area == area)
             .map(|stat| (stat.additions, stat.deletions))
     };
     assert_eq!(find("tracked.txt", DiffArea::Unstaged), Some((1, 0)));
@@ -513,6 +525,7 @@ fn offscreen_sidebar_requests_and_uses_file_stats() {
     ctx.frame(&mut target, &mut app);
     for session in &app.repos {
         session.handle.shutdown();
+        wait_worker_exit(session);
     }
 }
 
@@ -549,6 +562,7 @@ fn offscreen_renders_changes_sidebar() {
     ctx.frame(&mut target, &mut app);
     for session in &app.repos {
         session.handle.shutdown();
+        wait_worker_exit(session);
     }
 }
 
@@ -588,6 +602,7 @@ fn offscreen_keyboard_navigation_and_escape() {
 
     for session in &app.repos {
         session.handle.shutdown();
+        wait_worker_exit(session);
     }
 }
 fn wait_for_snapshot(
@@ -720,6 +735,7 @@ fn editing_gate_blocks_list_keys_and_esc_exits_input() {
 
     for session in &app.repos {
         session.handle.shutdown();
+        wait_worker_exit(session);
     }
 }
 
@@ -769,6 +785,7 @@ fn offscreen_stage_commit_loop_normal_repo() {
 
     for session in &app.repos {
         session.handle.shutdown();
+        wait_worker_exit(session);
     }
 }
 
@@ -816,6 +833,7 @@ fn offscreen_stage_commit_loop_unborn_repo() {
 
     for session in &app.repos {
         session.handle.shutdown();
+        wait_worker_exit(session);
     }
 }
 
@@ -855,6 +873,7 @@ fn offscreen_ctrl_enter_submits_when_ready() {
 
     for session in &app.repos {
         session.handle.shutdown();
+        wait_worker_exit(session);
     }
 }
 #[test]
@@ -944,6 +963,7 @@ fn offscreen_graph_shows_merge_history_and_selects_head() {
     ctx.frame(&mut target, &mut app);
     for session in &app.repos {
         session.handle.shutdown();
+        wait_worker_exit(session);
     }
 }
 
@@ -964,6 +984,7 @@ fn offscreen_graph_unborn_shows_empty_placeholder() {
     ctx.frame(&mut target, &mut app);
     for session in &app.repos {
         session.handle.shutdown();
+        wait_worker_exit(session);
     }
 }
 
@@ -999,6 +1020,7 @@ fn offscreen_graph_click_selects_second_row() {
 
     for session in &app.repos {
         session.handle.shutdown();
+        wait_worker_exit(session);
     }
 }
 #[test]
@@ -1145,7 +1167,7 @@ fn offscreen_drawer_commit_and_change_diff_modes() {
             .and_then(|session| session.snapshot.as_ref())
             .is_some_and(|snapshot| {
                 snapshot.entries.iter().any(|entry| {
-                    entry.path == *"base.txt" && entry.unstaged.is_some()
+                    entry.path == Path::new("base.txt") && entry.unstaged.is_some()
                 })
             })
     });
@@ -1173,6 +1195,7 @@ fn offscreen_drawer_commit_and_change_diff_modes() {
     ctx.frame(&mut target, &mut app);
     for session in &app.repos {
         session.handle.shutdown();
+        wait_worker_exit(session);
     }
 }
 
@@ -1341,6 +1364,7 @@ fn offscreen_open_repo_loads_bar_b_worktrees_meta_and_graph() {
     ctx.frame(&mut target, &mut app);
     for session in &app.repos {
         session.handle.shutdown();
+        wait_worker_exit(session);
     }
 }
 
@@ -1379,6 +1403,7 @@ fn offscreen_repo_tabs_switch_and_deduplicate_sessions() {
     ctx.frame(&mut target, &mut app);
     for session in &app.repos {
         session.handle.shutdown();
+        wait_worker_exit(session);
     }
 }
 
@@ -1402,6 +1427,7 @@ fn offscreen_fetch_error_clears_syncing_and_toasts() {
 
     for session in &app.repos {
         session.handle.shutdown();
+        wait_worker_exit(session);
     }
 }
 
@@ -1440,6 +1466,7 @@ fn test_branch(name: &str, is_current: bool, upstream: Option<&str>) -> BranchIn
         is_current,
         is_remote: false,
         upstream: upstream.map(str::to_string),
+        remote: None,
         ahead: None,
         behind: None,
         oid: "abc123".to_string(),
@@ -1604,6 +1631,7 @@ fn pick_sync_bar_respects_priority_order() {
     session.push_rejected = None;
     assert_eq!(pick_sync_bar(session), SyncBarState::None);
     session.handle.shutdown();
+    wait_worker_exit(session);
 }
 
 #[test]
@@ -1662,6 +1690,24 @@ fn push_entry_uses_upstream_presence() {
         }
     );
 
+    // 首次推送报真实远端:branch.<name>.remote(BranchInfo.remote)优先,
+    // 弹框不再写死 origin(与引擎 push_branch_impl 的远程解析同口径)。
+    session.meta = Some(test_meta(
+        RepoOpState::None,
+        vec![test_worktree("main", &path, None)],
+        vec![BranchInfo {
+            remote: Some("fork".to_string()),
+            ..test_branch("main", true, None)
+        }],
+    ));
+    assert_eq!(
+        push_entry(session),
+        PushEntry::FirstPush {
+            branch: "main".to_string(),
+            remote: "fork".to_string(),
+        }
+    );
+
     // worktree 存在 upstream：直接 push。
     session.meta = Some(test_meta(
         RepoOpState::None,
@@ -1682,6 +1728,7 @@ fn push_entry_uses_upstream_presence() {
     session.meta = Some(test_meta(RepoOpState::None, Vec::new(), Vec::new()));
     assert_eq!(push_entry(session), PushEntry::PushNow);
     session.handle.shutdown();
+    wait_worker_exit(session);
 }
 
 fn repo_with_merge_conflict() -> tempfile::TempDir {
@@ -1860,6 +1907,7 @@ fn offscreen_conflict_merge_shows_sync_bar_and_autoselects_conflict() {
 
     for session in &app.repos {
         session.handle.shutdown();
+        wait_worker_exit(session);
     }
 }
 
@@ -1935,6 +1983,7 @@ fn offscreen_modal_enter_activates_focused_button_not_hijacked() {
 
     for session in &app.repos {
         session.handle.shutdown();
+        wait_worker_exit(session);
     }
 }
 
@@ -2059,6 +2108,7 @@ fn badge_menu_closes_on_escape_outside_click_and_scroll() {
 
     for session in &app.repos {
         session.handle.shutdown();
+        wait_worker_exit(session);
     }
 }
 
@@ -2090,6 +2140,7 @@ fn switching_repo_clears_badge_menu() {
 
     for session in &app.repos {
         session.handle.shutdown();
+        wait_worker_exit(session);
     }
 }
 
@@ -2157,6 +2208,7 @@ fn offscreen_badge_menu_renders_and_badge_click_opens_menu() {
 
     for session in &app.repos {
         session.handle.shutdown();
+        wait_worker_exit(session);
     }
 }
 #[test]
@@ -2231,6 +2283,7 @@ fn open_repo_records_recent_only_on_success() {
     assert!(crate::recent::load_recent(&recent_file).is_empty());
     for session in &app.repos {
         session.handle.shutdown();
+        wait_worker_exit(session);
     }
 }
 
@@ -2300,6 +2353,7 @@ fn offscreen_dropped_file_toasts_and_dropped_repo_opens() {
     ctx.frame(&mut target, &mut app);
     for session in &app.repos {
         session.handle.shutdown();
+        wait_worker_exit(session);
     }
 }
 
@@ -2357,6 +2411,7 @@ fn offscreen_f5_refreshes_even_while_commit_input_focused() {
     );
     for session in &app.repos {
         session.handle.shutdown();
+        wait_worker_exit(session);
     }
 }
 
@@ -2376,6 +2431,7 @@ fn offscreen_clean_repo_renders_clean_changes_state() {
     ctx.frame(&mut target, &mut app);
     for session in &app.repos {
         session.handle.shutdown();
+        wait_worker_exit(session);
     }
 }
 
@@ -2486,6 +2542,7 @@ fn offscreen_sync_walkthrough_renders_all_five_states() {
 
     for session in &app.repos {
         session.handle.shutdown();
+        wait_worker_exit(session);
     }
 }
 
@@ -2573,6 +2630,7 @@ fn offscreen_long_diff_renders_word_highlights_and_overview_bar() {
     );
     for session in &app.repos {
         session.handle.shutdown();
+        wait_worker_exit(session);
     }
 }
 

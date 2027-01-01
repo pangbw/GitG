@@ -48,6 +48,17 @@ impl std::fmt::Debug for Git2Engine {
 }
 
 impl Git2Engine {
+    /// `branch.<name>.remote` 配置的推送远端名(未配置为 None)。
+    /// 首次推送弹框报真实远端用,与 push_branch_impl/fast_forward_branch_impl
+    /// 的远程解析同口径。
+    fn configured_remote(&self, branch: &str) -> Option<String> {
+        self.repo
+            .config()
+            .ok()?
+            .get_string(&format!("branch.{branch}.remote"))
+            .ok()
+    }
+
     fn relative_path(&self, path: &Path) -> PathBuf {
         if path.is_absolute() {
             path.strip_prefix(&self.workdir)
@@ -1358,7 +1369,9 @@ impl Git2Engine {
 
 impl GitEngine for Git2Engine {
     fn open(path: &Path) -> Result<Self, GitError> {
-        let repo = Repository::open(path).map_err(|err| {
+        // D3:用 discover 而非 open——拖入仓库的**子目录**也能打开所在仓库
+        // (旧行为报「不是一个 Git 仓库」,对用户是误导:它明明在仓库里)。
+        let repo = Repository::discover(path).map_err(|err| {
             GitError::new(
                 GitErrorKind::NotARepo,
                 format!("不是一个 Git 仓库：{}", path.display()),
@@ -1995,11 +2008,13 @@ impl GitEngine for Git2Engine {
                 }
                 _ => (None, None),
             };
+            let remote = self.configured_remote(&name);
             result.push(BranchInfo {
                 name,
                 is_current,
                 is_remote: false,
                 upstream,
+                remote,
                 ahead,
                 behind,
                 oid: oid.map(|oid| oid.to_string()).unwrap_or_default(),
@@ -2033,6 +2048,7 @@ impl GitEngine for Git2Engine {
                 is_current: true,
                 is_remote: false,
                 upstream: None,
+                remote: None,
                 ahead: None,
                 behind: None,
                 oid: String::new(),
@@ -2055,6 +2071,7 @@ impl GitEngine for Git2Engine {
                 is_current: false,
                 is_remote: true,
                 upstream: None,
+                remote: None,
                 ahead: None,
                 behind: None,
                 oid: oid.map(|oid| oid.to_string()).unwrap_or_default(),

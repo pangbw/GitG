@@ -260,7 +260,10 @@ pub enum PushOutcome {
     Pushed,
     UpToDate,
     RejectedNonFastForward { remote_ahead: Option<usize> },
-    AuthFailed,
+    // 认证失败不走这里:push 的错误统一 map_err(git_error) 成 Err(GitError),
+    // kind=Auth 的文案(「认证失败 · 请检查令牌、凭据助手或 SSH 密钥」)与
+    // detail 都由 Toast::git_error 原样带给用户——原先的 AuthFailed 变体
+    // 从未被构造,其写死的弱文案是死路(联合审查 D2)。
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -292,6 +295,9 @@ pub struct BranchInfo {
     pub is_current: bool,
     pub is_remote: bool,
     pub upstream: Option<String>,
+    /// `branch.<name>.remote` 配置的推送远端名;未配置为 None
+    /// (首次推送弹框据此报真实远端,不再写死 origin)。
+    pub remote: Option<String>,
     pub ahead: Option<usize>,
     pub behind: Option<usize>,
     pub oid: String,

@@ -271,6 +271,9 @@ pub struct RepoSession {
     pub syncing: bool,
     /// 当前正在执行的同步操作，用于放置 spinner。
     pub syncing_op: Option<SyncOp>,
+    /// 检出/合并/变基/继续/中止等本地操作的可读描述(`syncing_op` 为 None 时)。
+    /// 同步条据此显示「检出 main」等,不再把本地操作误标成「同步」+远端目标。
+    pub syncing_desc: Option<String>,
     /// 操作运行期间 worker 报告的最新同步进度。
     pub sync_progress: Option<SyncProgress>,
     /// 当 sync bar 显示非快进 push 拒绝时存在。
@@ -343,6 +346,7 @@ impl RepoSession {
     pub fn start_continue(&mut self) {
         self.syncing = true;
         self.syncing_op = None;
+        self.syncing_desc = Some("继续操作".to_string());
         self.sync_progress = None;
         self.demo_injection.begin(self.syncing_op);
         self.handle.continue_op();
@@ -351,6 +355,7 @@ impl RepoSession {
     pub fn start_abort(&mut self) {
         self.syncing = true;
         self.syncing_op = None;
+        self.syncing_desc = Some("中止操作".to_string());
         self.sync_progress = None;
         self.demo_injection.begin(self.syncing_op);
         self.handle.abort_op();
@@ -359,6 +364,7 @@ impl RepoSession {
     pub fn start_checkout(&mut self, branch: &str) {
         self.syncing = true;
         self.syncing_op = None;
+        self.syncing_desc = Some(format!("检出 {branch}"));
         self.sync_progress = None;
         self.demo_injection.begin(self.syncing_op);
         self.handle.checkout_branch(branch.to_string());
@@ -367,6 +373,7 @@ impl RepoSession {
     pub fn start_merge(&mut self, branch: &str) {
         self.syncing = true;
         self.syncing_op = None;
+        self.syncing_desc = Some(format!("合并 {branch}"));
         self.sync_progress = None;
         self.demo_injection.begin(self.syncing_op);
         self.handle.merge(branch.to_string());
@@ -375,6 +382,7 @@ impl RepoSession {
     pub fn start_rebase(&mut self, onto: &str) {
         self.syncing = true;
         self.syncing_op = None;
+        self.syncing_desc = Some(format!("变基到 {onto}"));
         self.sync_progress = None;
         self.demo_injection.begin(self.syncing_op);
         self.handle.rebase(onto.to_string());
@@ -661,6 +669,9 @@ pub fn push_entry(session: &RepoSession) -> PushEntry {
         return PushEntry::PushNow;
     };
     let mut known = false;
+    // 首次推送弹框要报真实远端:branch.<name>.remote 配置(BranchInfo.remote),
+    // 未配置回退 origin——与引擎 push_branch_impl 的远程解析同口径,不再写死。
+    let mut configured_remote: Option<String> = None;
     if let Some(worktree) = meta
         .worktrees
         .iter()
@@ -688,11 +699,12 @@ pub fn push_entry(session: &RepoSession) -> PushEntry {
         {
             return PushEntry::PushNow;
         }
+        configured_remote = info.remote.clone();
     }
     if known {
         PushEntry::FirstPush {
             branch,
-            remote: "origin".to_string(),
+            remote: configured_remote.unwrap_or_else(|| "origin".to_string()),
         }
     } else {
         PushEntry::PushNow
@@ -1085,6 +1097,7 @@ impl GitGApp {
             index_indicator: IndexIndicator::default(),
             syncing: false,
             syncing_op: None,
+            syncing_desc: None,
             sync_progress: None,
             push_rejected: None,
             conflict_autoselect_done: false,
@@ -1146,12 +1159,15 @@ impl GitGApp {
         self.view.hover_repo_tab = None;
         if self.repos.is_empty() {
             self.active = 0;
+            self.reset_repo_selection();
             return;
         }
         if index < self.active {
             self.active -= 1;
         } else if was_active {
             self.active = self.active.min(self.repos.len() - 1);
+            // m5:活动仓库换了,全局 ViewState 里指向旧仓库的选中/抽屉键必须重置。
+            self.reset_repo_selection();
             if let Some(session) = self.repos.get_mut(self.active)
                 && !session.worker_dead
                 && session.pending_meta.is_none()
@@ -1161,6 +1177,21 @@ impl GitGApp {
                 session.request_meta();
             }
         }
+    }
+
+    /// m5:ViewState 是全局的——切换/关闭仓库后,`selected`/`focus`/`hover`/
+    /// `selected_commit`/`current_object`/`commit_file` 还指向旧仓库的行与 oid。
+    /// 不重置时 `sync_drawer_requests` 会把旧仓库的 commit_detail 发给新仓库的
+    /// worker,B 的界面弹出关于 A 提交的错误 toast,列表高亮着 A 的行。
+    fn reset_repo_selection(&mut self) {
+        self.view.selected = None;
+        self.view.focus = None;
+        self.view.hover = None;
+        self.view.selected_commit = None;
+        self.view.current_object = None;
+        self.view.commit_file = None;
+        // 模态框也是针对旧仓库开的(确认时作用于 current()),一并关掉。
+        self.view.modal = None;
     }
 
     /// 当选中的主题变化时将其应用到 CPUI。
@@ -1231,6 +1262,8 @@ impl GitGApp {
         }
         self.active = index;
         self.view.badge_menu = None;
+        // m5:同上——切到新仓库,旧仓库的选中/抽屉键/模态框全部重置。
+        self.reset_repo_selection();
         let Some(session) = self.repos.get_mut(index) else {
             return;
         };
@@ -1415,8 +1448,12 @@ impl GitGApp {
                         session.pending_meta = None;
                         match result {
                             Ok(meta) => session.meta = Some(meta),
+                            // m6:与 diff 家族同口径——后台仓库的刷新错误不打断
+                            // 前台提示(view.toast 是全局单槽,后到者覆盖)。
                             Err(err) => {
-                                view.toast = Some(Toast::git_error(&err));
+                                if is_active {
+                                    view.toast = Some(Toast::git_error(&err));
+                                }
                             }
                         }
                     }
@@ -1490,6 +1527,10 @@ impl GitGApp {
                         }
                     }
                     RepoEvent::Stats { result, .. } => match result {
+                        // m4:stats 是独立的索引读取,不与快照 gen 绑定——极端交错下
+                        // 可能出现「T 时刻的快照 + T+δ 时刻的统计」的瞬态不一致
+                        // (下次刷新自愈)。绑定快照 gen 需改事件协议,权衡后记录在
+                        // REVIEW-2027-01-02.md,暂不实现。
                         Ok(stats) => session.file_stats = stats,
                         Err(_) => session.file_stats.clear(),
                     },
@@ -1499,6 +1540,7 @@ impl GitGApp {
                             session.active_job = None;
                             session.syncing = false;
                             session.syncing_op = None;
+                            session.syncing_desc = None;
                             session.sync_progress = None;
                             session.index_indicator.last_done_at = Some(now);
                         } else {
@@ -1509,7 +1551,10 @@ impl GitGApp {
                         }
                     }
                     RepoEvent::Error(err) => {
-                        view.toast = Some(Toast::git_error(&err));
+                        // m6:同 Meta 错误口径——只报前台仓库。
+                        if is_active {
+                            view.toast = Some(Toast::git_error(&err));
+                        }
                     }
                     RepoEvent::OpFinished { op, result, .. } => {
                         // 写操作后续的自动快照复用当前 generation，允许重新请求 stats。
@@ -1518,6 +1563,7 @@ impl GitGApp {
                         }
                         session.syncing = false;
                         session.syncing_op = None;
+                        session.syncing_desc = None;
                         session.sync_progress = None;
                         session.request_meta();
                         match (op, result) {
@@ -1548,16 +1594,6 @@ impl GitGApp {
                                     PushOutcome::RejectedNonFastForward { remote_ahead } => {
                                         session.push_rejected = Some(remote_ahead);
                                     }
-                                    PushOutcome::AuthFailed => {
-                                        if is_active {
-                                            // 与引擎的认证映射文案(git2_engine 的
-                                            // readable_remote_error/fallback_message)统一,
-                                            // 给出下一步;旧文案「推送失败：认证失败」是死路。
-                                            view.toast = Some(Toast::error(
-                                                "推送失败：认证失败 · 请检查令牌、凭据助手或 SSH 密钥",
-                                            ));
-                                        }
-                                    }
                                 }
                             }
                             (OpKind::Fetch | OpKind::Pull | OpKind::PullBranch, Ok(_outcome)) => {
@@ -1576,7 +1612,11 @@ impl GitGApp {
                                 }
                             }
                             (_, Err(err)) => {
-                                view.toast = Some(Toast::git_error(&err));
+                                // m6:后台仓库的写失败不打断前台提示(与上方
+                                // Commit 成功提示的 is_active 门控同口径)。
+                                if is_active {
+                                    view.toast = Some(Toast::git_error(&err));
+                                }
                             }
                         }
                     }
@@ -1584,7 +1624,18 @@ impl GitGApp {
             }
 
             if session.events.is_disconnected() || session.handle.is_closed() {
-                session.worker_dead = true;
+                if !session.worker_dead {
+                    session.worker_dead = true;
+                    // UX#7:断连不再是死路——给前台仓库一条带出口的提示
+                    // (旧行为:两处「仓库连接已断开」展示后无任何动作入口,
+                    // F5 也被 !worker_dead 守卫吞掉)。
+                    if is_active {
+                        view.toast = Some(Toast::error(format!(
+                            "「{}」的仓库连接已断开，请关闭该标签后重新打开",
+                            session.name
+                        )));
+                    }
+                }
                 session.active_job = None;
             }
         }
@@ -1748,20 +1799,33 @@ impl GitGApp {
             self.view.focus = move_focus(&rows, self.view.focus.as_ref(), -1);
         }
 
-        if ui.take_key(Key::Space)
-            && let Some(focus) = self.view.focus.clone()
-            && let Some(row) = rows.iter().find(|row| row_matches(row, &focus))
-        {
-            match row.section {
-                ListSection::Conflict => {
-                    self.view.toast = Some(Toast::info("冲突文件请先解决冲突"));
+        // UX#8:Space 两种情况都要有反馈——无焦点环时告诉用户怎么建;
+        // 冲突行给出下一步(与 merge_sync_text 同口径),不是只说「先解决」。
+        if ui.take_key(Key::Space) {
+            let focused_row = self
+                .view
+                .focus
+                .as_ref()
+                .and_then(|focus| rows.iter().find(|row| row_matches(row, focus)));
+            match focused_row {
+                None => {
+                    self.view.toast = Some(Toast::info(
+                        "先用 ↑/↓ 把焦点环移到目标行，再按 Space 暂存或取消暂存",
+                    ));
                 }
-                ListSection::Staged => {
-                    handle.unstage(row.path.clone());
-                }
-                ListSection::Unstaged => {
-                    handle.stage(row.path.clone());
-                }
+                Some(row) => match row.section {
+                    ListSection::Conflict => {
+                        self.view.toast = Some(Toast::info(
+                            "冲突文件：在外部编辑器解决冲突并暂存该文件标记已解决后，再点『继续』",
+                        ));
+                    }
+                    ListSection::Staged => {
+                        handle.unstage(row.path.clone());
+                    }
+                    ListSection::Unstaged => {
+                        handle.stage(row.path.clone());
+                    }
+                },
             }
         }
     }
@@ -2257,9 +2321,16 @@ impl GitGApp {
     /// T20 第二层探针：主窗口 outer 位置/尺寸变化时打一行。
     /// 只在变化时打 —— 每帧都打会刷掉日志。
     fn log_placement_probe(&mut self, ui: &mut Ui<'_>) {
-        // 排错阶段：无条件打一行，证明探针本身在跑。
-        // 静默有两种可能（探针没跑 / 跑了但量不到），先分清是哪一种。
         self.probe_frames += 1;
+        // F1:探针是验收期工装,不是常驻功能——头 30 帧(补救窗口)逐帧全量
+        // EnumWindows;之后降频到约每秒一次(每 60 帧),迟到窗口的诊断仍在线,
+        // 每帧开销降为 1/60。GITG_DEBUG_LAYOUT=1 保持逐帧(复查用)。
+        if self.probe_frames > 30
+            && self.probe_frames % 60 != 0
+            && std::env::var_os("GITG_DEBUG_LAYOUT").is_none()
+        {
+            return;
+        }
         let raw = probe_window_rect();
         if self.probe_frames <= 3 {
             eprintln!(
@@ -2655,7 +2726,9 @@ fn days_to_date(days_since_epoch: i64) -> (i64, u32, u32) {
 
 /// 将 snapshot 展平为显示行：conflicts、staged，然后是 unstaged。
 pub fn flatten_rows(snapshot: &Snapshot) -> Vec<Row> {
-    let mut rows = Vec::new();
+    // 每帧多次调用(handle_keyboard/事件处理),预分配到上界:
+    // 冲突行每条目至多 1 行,非冲突条目至多 staged+unstaged 2 行。
+    let mut rows = Vec::with_capacity(snapshot.entries.len().saturating_mul(2));
 
     for entry in &snapshot.entries {
         if entry.conflict {
