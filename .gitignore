@@ -8,3 +8,6 @@
 .DS_Store
 .idea/
 .vscode/
+
+# Windows 重定向产物（`cmd > nul` 在 bash 里生成的实体文件）
+nul
