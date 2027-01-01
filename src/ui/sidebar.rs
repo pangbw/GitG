@@ -229,17 +229,25 @@ fn render_commit_area(
 /// `#3B82F6` 50% 叠 `#1F1F23` = **#2D518D**，与旧版 `.disabled(true)` 渲染出来的
 /// 底色逐位一致（验收断言 3 认的就是这个色）。从主题算出来是为了浅色主题也跟着对。
 ///
-/// 文字色直写 `#D4D4D4`（gtask_fb370a6d33）：对 `#2D518D` 是 **5.30:1**，AA 门槛
-/// 4.5:1 之上留了 18% 余量；`#C4C4C4` 只有 4.50 骑线，子像素抗锯齿会把边缘拉下线。
+/// 文字色按主题取（I：原先两主题都写死 `#D4D4D4`）：
+/// - 暗色：`#D4D4D4`（gtask_fb370a6d33），对 `#2D518D` 是 **5.30:1**，AA 门槛
+///   4.5:1 之上留了 18% 余量；`#C4C4C4` 只有 4.50 骑线，子像素抗锯齿会把边缘拉下线。
+/// - 亮色：底是 `#2563EB` 50% 叠 `#FFFFFF` = **#92B1F5**，`#D4D4D4` 对它只有
+///   2.14:1；改用 `theme.foreground`（#18181B），对 `#92B1F5` 是 **8.29:1**。
 pub fn disabled_commit_button_colors(theme: &Theme) -> (Color, Color) {
     let bg = theme.accent.mix(theme.surface, 1.0 - theme.disabled_opacity);
-    (bg, Color::hex(0xd4d4d4))
+    let fg = if theme.is_dark() {
+        Color::hex(0xd4d4d4)
+    } else {
+        theme.foreground
+    };
+    (bg, fg)
 }
 
 /// 禁用态提交按钮：CPUI 的 `.disabled(true)` 把底 + 字整行按 `disabled_opacity`
 /// 压暗，按钮又没有单独的文字色旋钮（`accent_foreground` 是主题级字段，动它会连带
 /// 启用态），所以禁用态照按钮同一套尺寸（高 `control_height`、圆角 `radius`、全宽居中、
-/// 字号 `font_size`）自己画一层，只把文字色直写成 `#D4D4D4`。
+/// 字号 `font_size`）自己画一层，文字色按主题取（见 `disabled_commit_button_colors`）。
 fn disabled_commit_button(ui: &mut Ui<'_>, theme: &Theme) {
     let (bg, fg) = disabled_commit_button_colors(theme);
     ui.container(
@@ -519,6 +527,34 @@ mod tests {
         let (bg, fg) = disabled_commit_button_colors(&Theme::dark());
         assert_eq!(hex8(bg), 0x2D518D);
         assert_eq!(hex8(fg), 0xD4D4D4);
+    }
+
+    /// I：亮色禁用按钮文字色改 theme.foreground 后，两主题各自的
+    /// (底, 字) 对比度都 >= 4.5，且暗色返回值仍是验收过的
+    /// (#2D518D, #D4D4D4)；亮色底是 accent 50% 叠 surface = #92B1F5，
+    /// 字是 #18181B，设计师复算 8.29:1。
+    #[test]
+    fn disabled_button_pair_passes_aa_in_both_themes() {
+        let (light, dark) = crate::app::tuned_themes();
+        // 暗色：验收过的两色一个都不能动。
+        let (dark_bg, dark_fg) = disabled_commit_button_colors(&dark);
+        assert_eq!(hex8(dark_bg), 0x2D518D);
+        assert_eq!(hex8(dark_fg), 0xD4D4D4);
+        let dark_ratio = contrast(dark_bg, dark_fg);
+        assert!(dark_ratio >= 4.5, "暗色禁用按钮 {dark_ratio:.2}:1 < 4.5:1");
+        // 亮色：底 #92B1F5、字 #18181B。
+        let (light_bg, light_fg) = disabled_commit_button_colors(&light);
+        assert_eq!(hex8(light_bg), 0x92B1F5);
+        assert_eq!(hex8(light_fg), 0x18181B);
+        let light_ratio = contrast(light_bg, light_fg);
+        assert!(light_ratio >= 4.5, "亮色禁用按钮 {light_ratio:.2}:1 < 4.5:1");
+        assert!(
+            (light_ratio - 8.29).abs() < 0.02,
+            "设计师复算 8.29:1，实得 {light_ratio:.2}:1"
+        );
+        // 旧修法在亮色下确实不过（口径钉死，防止回退没人发现）。
+        let old_ratio = contrast(light_bg, Color::hex(0xd4d4d4));
+        assert!(old_ratio < 4.5, "旧 #D4D4D4 在亮色底上应当不过 AA，实得 {old_ratio:.2}:1");
     }
 
     /// 验收判据：禁用态文字对底色 >= 4.5:1（小字号 AA）。

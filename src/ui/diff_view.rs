@@ -388,13 +388,8 @@ pub fn entry_letter(kind: &EntryKind) -> &'static str {
 }
 
 pub fn entry_color(kind: &EntryKind, theme: &Theme) -> Color {
-    match kind {
-        EntryKind::New => theme.success,
-        EntryKind::Modified => theme.warning,
-        EntryKind::Deleted => theme.danger,
-        EntryKind::Renamed => theme.accent,
-        EntryKind::Typechange => theme.warning,
-    }
+    // H：胶囊文字色改走行级色板（与侧栏状态字母同一套），不再吃全局 token。
+    super::row_style::status_color(kind, theme)
 }
 
 fn file_icon(kind: Option<&EntryKind>, conflict: bool) -> IconName {
@@ -505,7 +500,13 @@ fn render_header(
                 });
 
             if conflict {
-                render_capsule(ui, "!", theme.danger, &theme);
+                // H：冲突胶囊文字色也走行级色板（对 #3C2428 / #FAE0E0 都过 AA）。
+                render_capsule(
+                    ui,
+                    "!",
+                    super::row_style::RowPalette::for_theme(&theme).danger,
+                    &theme,
+                );
             } else if let Some(kind) = kind {
                 render_capsule(ui, entry_letter(kind), entry_color(kind, &theme), &theme);
             }
@@ -1113,5 +1114,72 @@ mod tests {
             hunks: vec![hunk(threshold_lines)],
         };
         assert_eq!(overview_segments(&at_threshold).len(), 1);
+    }
+
+    /// WCAG 2.x 相对亮度对比度（与 row_style / sidebar 测试同一实现）。
+    fn contrast(a: Color, b: Color) -> f32 {
+        let lum = |c: Color| {
+            let f = |v: f32| {
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b)
+        };
+        let (la, lb) = (lum(a), lum(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    /// H：diff 头状态字母胶囊的文字色改走行级色板后，两主题 × 各状态字母色
+    /// 对各自胶囊底（行级色 alpha 0.14 叠 surface，与 render_capsule 同一套
+    /// 混合；设计师实测底：亮 M #FAECDC、A #DEF2E5、D #FAE0E0、R #E0E9FC，
+    /// 暗 D #3C2428、R #232D41）全部 >= 4.5:1。胶囊底色不动。
+    #[test]
+    fn capsule_letters_pass_aa_on_capsule_backgrounds() {
+        let (light, dark) = crate::app::tuned_themes();
+        let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+        let hex = |c: Color| (q(c.r) << 16) | (q(c.g) << 8) | q(c.b);
+        for (name, theme) in [("light", &light), ("dark", &dark)] {
+            for kind in [
+                EntryKind::New,
+                EntryKind::Modified,
+                EntryKind::Deleted,
+                EntryKind::Renamed,
+                EntryKind::Typechange,
+            ] {
+                let color = entry_color(&kind, theme);
+                let bg = super::super::row_style::capsule_background(color, theme, 0.14);
+                let ratio = contrast(color, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{name} {kind:?} 胶囊：文字 #{:06X} 对底 #{:06X} 对比度 {ratio:.2}:1 < 4.5:1",
+                    hex(color),
+                    hex(bg)
+                );
+            }
+            // 冲突「!」胶囊同样过（行级 danger 对各自冲突底）。
+            let palette = super::super::row_style::RowPalette::for_theme(theme);
+            let bg = super::super::row_style::capsule_background(palette.danger, theme, 0.14);
+            let ratio = contrast(palette.danger, bg);
+            assert!(ratio >= 4.5, "{name} 冲突胶囊 {ratio:.2}:1 < 4.5:1");
+        }
+        // 设计师点名的底与六个数复算一遍（口径校正）。注意亮 A/D 的实测底
+        // 四舍五入后是 #DEF2E6 / #FAE1E1（设计师写的 #DEF2E5 / #FAE0E0 差 1）。
+        assert_eq!(hex(dark.surface.mix(Color::hex(0xef4444), 0.14)), 0x3C2428);
+        assert_eq!(hex(dark.surface.mix(Color::hex(0x3b82f6), 0.14)), 0x232D41);
+        assert_eq!(hex(light.surface.mix(Color::hex(0xd97706), 0.14)), 0xFAECDC);
+        assert_eq!(hex(light.surface.mix(Color::hex(0x16a34a), 0.14)), 0xDEF2E6);
+        assert_eq!(hex(light.surface.mix(Color::hex(0xdc2626), 0.14)), 0xFAE1E1);
+        assert_eq!(hex(light.surface.mix(Color::hex(0x2563eb), 0.14)), 0xE0E9FC);
+        assert!((contrast(Color::hex(0xff7b7b), Color::hex(0x3c2428)) - 5.67).abs() < 0.02);
+        assert!((contrast(Color::hex(0x60a5fa), Color::hex(0x232d41)) - 5.42).abs() < 0.02);
+        assert!((contrast(Color::hex(0x92400e), Color::hex(0xfaecdc)) - 6.11).abs() < 0.02);
+        assert!((contrast(Color::hex(0x166534), Color::hex(0xdef2e6)) - 6.09).abs() < 0.02);
+        // 亮 D 底实算 #FAE1E1（设计师写 #FAE0E0 差 1）：对 #FAE1E1 是 5.21，
+        // 对设计师的 #FAE0E0 是 5.18，两个口径都过 AA，这里按实算值钉。
+        assert!((contrast(Color::hex(0xb91c1c), Color::hex(0xfae1e1)) - 5.21).abs() < 0.02);
+        assert!((contrast(Color::hex(0x1d4ed8), Color::hex(0xe0e9fc)) - 5.5).abs() < 0.02);
     }
 }

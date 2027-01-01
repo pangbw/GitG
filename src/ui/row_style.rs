@@ -77,7 +77,8 @@ pub fn render_stats_pair(ui: &mut Ui<'_>, theme: &Theme, additions: u32, deletio
         .text_color(del_color);
 }
 
-/// 状态字母的行级颜色：与 `RowPalette` 同一色板。
+/// 状态字母 / 胶囊的色板取色：与 `RowPalette` 同一色板（diff 头胶囊也走这套，
+/// H：胶囊文字色原先吃全局 token，亮 M 2.74 / A 2.82 / D 3.88 / R 4.25 不过 AA）。
 pub fn status_color(kind: &EntryKind, theme: &Theme) -> Color {
     let palette = RowPalette::for_theme(theme);
     match kind {
@@ -87,6 +88,14 @@ pub fn status_color(kind: &EntryKind, theme: &Theme) -> Color {
         EntryKind::Renamed => palette.accent,
         EntryKind::Typechange => palette.warning,
     }
+}
+
+/// 胶囊底色：行级色按 `alpha` 叠在面板面上（与 `render_capsule` 的
+/// `.bg(color.alpha(0.14))` 同一套 alpha 混合 —— 源色 0.14 不透明度
+/// src-over 到 `theme.surface` 上）。给测试量对比度用。
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn capsule_background(color: Color, theme: &Theme, alpha: f32) -> Color {
+    theme.surface.mix(color, alpha)
 }
 
 #[cfg(test)]
