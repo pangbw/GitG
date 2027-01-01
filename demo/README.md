@@ -15,7 +15,7 @@ unset WAYLAND_DISPLAY
 DISPLAY=:0 WINIT_X11_SCALE_FACTOR=1 ./target/debug/gitg --size 1138x779 <repo>
 ```
 
-`1138x779` = 客户区 1100×720 加上 X11 装饰（左 38px、上 60px），截图后客户区正好完整。
+`1138x779` = 客户区 1100×720 加上 X11 装饰（左 38px、上 59px），截图后客户区正好完整。
 
 ## 目录
 
@@ -23,7 +23,15 @@ DISPLAY=:0 WINIT_X11_SCALE_FACTOR=1 ./target/debug/gitg --size 1138x779 <repo>
 | --- | --- |
 | `x11/run-x11.sh` | X11 后端启动，默认补 `--size 1138x779`，日志写 `/tmp/gitg-app.log` |
 | `x11/git-daemon.sh` | 起 `git daemon`（9418）+ 限速代理（19418，两个方向都限 1.5MB/s） |
-| `repos/make-demos.sh` | 造演示仓库：01-dirty … 05-diverge、06-behind、07-rejected、08-firstpush、09-authfail、10-progress |
+| `repos/make-states.sh` | 造演示仓库 01-dirty … 05-diverge（状态形态） |
+| `repos/make-06-behind.sh` | 造 06-behind（本地落后上游 2 个提交） |
+| `repos/make-sync-repos.sh` | 造 07-rejected（推送被拒）、08-firstpush（首次推送设上游） |
+| `repos/make-10-progress.sh` | 造 10-progress（多对象 + 大总量，慢传输进度条素材） |
+| `windows/make-demo-repo.sh` | Windows（Git Bash）侧造演示仓，临时目录用 %TEMP% |
+| `windows/acceptance-shot.ps1` | 验收截图重试门：启动 → 等 12 秒 → 枚举窗口 → 不在位重开，最多 5 轮 |
+| `windows/baseline-window.ps1` | 第二桌面工装（CreateDesktop + EnumDesktopWindows + PrintWindow flag=3） |
+| `windows/content-assert.ps1` / `windows/deskshot.ps1` | 截图内容断言 / 第二桌面截图 |
+| `x11/throttle.py` | git daemon 的限速代理（git-daemon.sh 调用） |
 | `shots/capture.ps1` | 找到 GitG 窗口并 `PrintWindow` 存 PNG |
 | `shots/click.ps1` | 按截图坐标点击（窗口原点从 `GetWindowRect` 取，不写死） |
 | `shots/assert-rows.ps1` | 空闲帧与目标帧逐行比对，定位同步条/按钮区域 |

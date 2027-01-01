@@ -10,7 +10,7 @@
 | Bar B「＋ 添加工作树」 | 点了弹 toast「添加工作树：后续版本」 | `src/ui/bar_b.rs` |
 | ~~索引指示器百分比~~ **已修** | 右上角指示器只剩 spinner + 「索引中」，百分比只出现在正在跑的同步按钮上（「抓取 13%」），同步条进度条读 `sync_progress`。`IndexIndicator.percent` 字段已删 | backlog `gtask_29e6729e5e` |
 | ~~落后提示~~ **已修** | 拉取按钮悬停：落后 ≥ 1 时显示「拉取 · 落后 N 个提交」（与 worktree 标签 ↓N 同源），落后 0 / 无上游 / 快照未到保持「拉取（选择策略）」；禁用态只说原因 | backlog `gtask_f2540bf3f6` |
-| 仓库名竖块 | 主区那个竖排的仓库名只是占位，没接到真实仓库元数据 | 设计师验收时指出，待接 `RepoMeta` |
+| 主区仓库名 | 竖排占位块已移除；主区头部为横排「提交图 · {名称} · …」，名称来自真实路径文件夹名（`session.name`），但仍未接完整 `RepoMeta` | 待接 `RepoMeta` |
 
 ## 预览包相关
 
@@ -55,9 +55,9 @@
   `-32000,-32000 199x34` 停放位不动；探针钉住原因是「居中算完时窗口还没创建」。
   补救：探针头 30 帧里 `raw` 从 None 变 Some 的那一帧补一次 `SetWindowPos` 居中
   （幂等：只认刚出现那一帧，且只在 x < -1000 时动）。**40 轮正式口径**
-  （`baseline-window-vd.ps1`，第二桌面 `GitGTest`，2027-01-01 05:00–05:12，两发同一份
+  （`baseline-window.ps1`，第二桌面 `GitGTest`，2027-01-01 05:00–05:12，两发同一份
   exe sha256 `92CA7EF1DFC3`）：`OK_SIZE/OK_CONTENT 40/40`、`PARKED 0/40`、`NOWINDOW 0`、
-  `MISSED 0`（逐轮数据 `gitg-preview/windows-preview/t20-40rounds-2027-01-01.txt`）。
+  `MISSED 0`（逐轮数据 `gitg-preview/windows-preview/t20-40rounds-2027-01-01.txt`，外部预览包，不在仓库内）。
   每轮 `sep_x=350/350`、`2D518D_h=40(y848..887)`、`3B82F6_h=21(y579..599)`、
   `button_h=40(from=2D518D)`、截图非纯色（distinct≈1097、最大色占比 45%）。
   **诚实脚注（@rust 裁）：41/41 轮（含 1 轮硬门）`diag remedy ok=false`，补救路径一次都没被

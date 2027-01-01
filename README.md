@@ -10,7 +10,7 @@ GitG 是一个用 Rust 和 [CPUI](https://cpui.io) 框架编写的轻量级 Git 
 - **操作状态徽章**：合并中、变基中（含步骤计数）、Cherry-pick 中、Revert 中。
 - **同步控件**：抓取、拉取（下拉选择「仅快进 / 合并 / 变基」三种策略）、推送（首次推送弹出设置上游确认框）。
 - **索引指示器**：定时轻扫、显式刷新和写操作后显示索引中/完成/进度百分比。
-- **主题切换**：Bar B 第一行右端 `☾/☀` 按钮在「夜航（深色）」与「晴昼（浅色）」之间运行时切换（不持久化）。
+- **主题切换**：Bar B 第一行右端 `◐/☀` 按钮在「夜航（深色）」与「晴昼（浅色）」之间运行时切换（不持久化）。
 
 ### 改动左栏
 - **三段式列表**：冲突 / 已暂存 / 未暂存，空段自动隐藏。
@@ -60,7 +60,7 @@ GitG 是一个用 Rust 和 [CPUI](https://cpui.io) 框架编写的轻量级 Git 
 
 ## 架构
 
-- **GitEngine trait**（`src/git/engine.rs`）：引擎契约，所有方法 `&mut self`，错误统一为 `GitError`（不向 UI 泄漏 `git2` 错误）。`Git2Engine` 是唯一实现，UI 不直接依赖 `git2`。
+- **GitEngine trait**（`src/git/engine.rs`）：引擎契约，除 `open` 构造外所有方法 `&mut self`，错误统一为 `GitError`（不向 UI 泄漏 `git2` 错误）。`Git2Engine` 是唯一实现，UI 不直接依赖 `git2`。
 - **Worker 线程 + mpsc + generation**（`src/git/worker.rs`）：每个打开的仓库独占一个 worker 线程，UI 通过 `RepoHandle` 发送命令，worker 通过 `EventRx` 回传 `RepoEvent`。读查询带 generation 计数器，新请求会使旧请求结果失效；写操作串行执行并在成功后自动刷新快照与元数据。
 - **Snapshot 原子下发**：`Snapshot` 在同一次索引读取中同时生成 HEAD、文件状态、冲突列表与操作状态，经 `RepoEvent::Snapshot` 整体替换 UI 侧状态，避免半更新。
 - **RepoEvent 事件表**：`Snapshot`、`Diff`、`Stats`、`CommitDiff`、`Graph`、`Meta`、`CommitDetail`、`OpFinished`、`Job`、`SyncProgress`、`Error`。UI 在 `GitGApp::process_events` 中消费并按当前选中对象过滤/修复选中状态。
@@ -92,9 +92,9 @@ mise exec -- cargo clippy --all-targets
 
 ## 测试说明
 
-当前测试套件包含 137 个测试，覆盖：
+当前测试套件包含 172 个测试，覆盖：
 
-- **Git 引擎与 worker**：打开仓库、快照、diff（统一/重命名/二进制/截断）、暂存/取消暂存（含全部暂存/全部取消）、提交、提交图与分页、分支/工作树/操作状态、抓取/拉取三策略/推送（含首次推送设置上游、force-with-lease、非快进被拒、认证失败）、合并/变基/继续/中止、generation 失效与 worker 生命周期、逐文件增删统计与 stats generation 过滤。
+- **Git 引擎与 worker**：打开仓库、快照、diff（统一/重命名/二进制/截断）、暂存/取消暂存（含全部暂存/全部取消）、提交、提交图与分页、分支/工作树/操作状态、抓取/拉取三策略/推送（含首次推送设置上游、force-with-lease、非快进被拒、认证失败的错误映射——无端到端认证用例）、合并/变基/继续/中止、generation 失效与 worker 生命周期、逐文件增删统计与 stats generation 过滤。
 - **UI 纯函数**：行扁平化与选中修复、J/K/↑↓/Space 导航、提交按钮状态机、同步条状态优先级与文案、推送入口判定、徽章菜单模型、词级 diff（空串、纯增删、改词、多处修改、Unicode）、概览条分段与阈值、批量操作按钮条件、主题切换状态。
 - **Offscreen 渲染走查**：使用真实临时仓库 worker + `cpui::Offscreen` 验证有改动/干净/冲突/空状态、同步中/被拒/首次推送/合并冲突/认证失败 toast、抽屉统一/并排 diff、徽章菜单、拖入打开、最近列表、F5 刷新、运行时主题切换等路径均能渲染且不 panic。
 
@@ -122,14 +122,14 @@ mise exec -- cargo clippy --all-targets
   - **验收注意事项（两个坑都是实验三发换来的）**：① `set_window_size` 不创建窗口；Windows 宿主上窗口落地依赖 `set_zoom` 的副作用（值 1.0 即可，实测三发对照：不调→只剩辅助窗口，调→窗口出现）。所以隐式分支**恰好一次** `set_zoom(1.0)`，契约由 `zoom_calls` 的单测钉住。② 量窗口前**至少等 12 秒** —— 8 秒时枚举会只看到辅助窗口，误判成「窗口不出现」。③ 左栏比例用**净面板口径**：560/2200 = 25.45%，对应规格里的 280 逻辑 px；算上 13px 窗口边框是 573/2200 = 26.05%，别混用。
   - **验收截图用重试门脚本**：`demo/windows/acceptance-shot.ps1` —— 启动 → 等 12 秒 → 枚举窗口 → 主窗口不在位就重开，最多 5 轮。以窗口枚举为准，不以日志为准（抖动时两种日志一样）。它同时做了 `SetProcessDpiAwarenessContext(-4)`，量到的就是真实坐标，不用再乘 2。
   `source` 三取一：`embedded`（编进二进制）/ `exe_dir`（exe 同级 `assets/fonts/`）/ `font_dir`（`GITG_FONT_DIR`）。
-- 测试工装（Windows，第二桌面）：`baseline-window-vd.ps1` —— `CreateDesktop` 建私有桌面
+- 测试工装（Windows，第二桌面）：`baseline-window.ps1` —— `CreateDesktop` 建私有桌面
   `GitGTest`，`CreateProcess` 带 `STARTUPINFO.lpDesktop` 起 gitg，窗口生在第二桌面、Owner 当前桌面
   零闪现零抢焦点；枚举一律走 `EnumDesktopWindows`（`EnumWindows` 是桌面作用域的，看不见别的桌面）。
   跨桌面抓图必须 `PrintWindow(hwnd, hdc, 3)`（`PW_CLIENTONLY|PW_RENDERFULLCONTENT`）拿真帧；
   `flag=1` 在非活动桌面全是 `#000000`（实测）。抓图进程自己要先
   `SetProcessDpiAwarenessContext(-4)`，否则 `GetClientRect` 给未缩放坐标。T20 的 40 轮数据
-  （`0 PARKED/40`，严格读法见 `KNOWN-PLACEHOLDERS.md`）与逐轮落盘见预览包
-  `t20-40rounds-2027-01-01.txt`。
+  （`0 PARKED/40`，严格读法见 `KNOWN-PLACEHOLDERS.md`）与逐轮落盘见外部预览包
+  `t20-40rounds-2027-01-01.txt`（不在仓库内）。
 - 符号字形（▷ / ◐ 等）目前是碰字体里存在的码位，后续应改为 cpui 图标组件；
 
 ## 目录结构
@@ -138,6 +138,8 @@ mise exec -- cargo clippy --all-targets
 src/
 ├── main.rs              # 程序入口：窗口选项、字体、初始主题，运行 GitGApp
 ├── app.rs               # 应用状态、事件处理、快捷键、纯逻辑函数与测试
+├── demo.rs              # 进度注入与可观测性开关（GITG_DEMO_PROGRESS 等）
+├── fonts.rs             # 字体加载：内嵌 → exe 同级 assets/fonts → 系统回退
 ├── recent.rs            # 最近打开仓库列表的读写与去重
 ├── git/
 │   ├── mod.rs           # 模块导出与 worker 启动辅助
@@ -154,9 +156,12 @@ src/
     ├── drawer.rs        # 底部抽屉、提交详情、文件列表
     ├── diff_view.rs     # 统一/并排 diff、词级高亮、概览条
     ├── sync_bar.rs      # 同步条进度/冲突/被拒/操作态
-    └── modal.rs         # 居中弹框
+    ├── modal.rs         # 居中弹框
+    └── row_style.rs     # 行配色与对比度
 assets/fonts/            # 内置 Inter 与 Noto Sans SC 子集字体
 ```
+
+各模块的单元测试从源文件内联 `mod tests` 抽到了同级 `tests.rs`，生产文件只保留 `#[cfg(test)] mod tests;` 声明。共 13 个：`src/main/tests.rs`、`src/app/tests.rs`、`src/demo/tests.rs`、`src/fonts/tests.rs`、`src/recent/tests.rs`、`src/git/{git2_engine,types,worker}/tests.rs`、`src/ui/{bar_b,diff_view,main_content,row_style,sidebar}/tests.rs`。
 
 ## 许可证
 
