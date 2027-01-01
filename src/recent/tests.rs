@@ -1,0 +1,64 @@
+use super::*;
+
+fn p(name: &str) -> PathBuf {
+    PathBuf::from("/tmp").join(name)
+}
+
+#[test]
+fn push_recent_dedupes_moves_to_front_and_caps() {
+    let mut list = Vec::new();
+    for index in 0..12 {
+        push_recent(&mut list, &p(&format!("repo-{index}")));
+    }
+    assert_eq!(list.len(), MAX_RECENT);
+    assert_eq!(list[0], p("repo-11"));
+    assert_eq!(list[9], p("repo-2"));
+
+    push_recent(&mut list, &p("repo-5"));
+    assert_eq!(list.len(), MAX_RECENT);
+    assert_eq!(list[0], p("repo-5"));
+    assert_eq!(
+        list.iter().filter(|entry| **entry == p("repo-5")).count(),
+        1
+    );
+    assert_eq!(list[9], p("repo-2"));
+}
+
+#[test]
+fn remove_recent_reports_presence() {
+    let mut list = vec![p("a"), p("b"), p("c")];
+    assert!(remove_recent(&mut list, &p("b")));
+    assert_eq!(list, vec![p("a"), p("c")]);
+    assert!(!remove_recent(&mut list, &p("b")));
+}
+
+#[test]
+fn parse_recent_skips_blanks_dedupes_and_caps() {
+    let text = "\n/tmp/a\n/tmp/b\n/tmp/a\n\n/tmp/c\n";
+    assert_eq!(parse_recent(text), vec![p("a"), p("b"), p("c")]);
+
+    let many: String = (0..15).map(|index| format!("/tmp/r{index}\n")).collect();
+    let parsed = parse_recent(&many);
+    assert_eq!(parsed.len(), MAX_RECENT);
+    assert_eq!(parsed[0], p("r0"));
+    assert_eq!(parsed[9], p("r9"));
+}
+
+#[test]
+fn save_and_load_roundtrip_uses_tempfile() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("gitg").join("recent.txt");
+    assert!(load_recent(&file).is_empty());
+
+    let list = vec![p("first"), p("second"), p("third")];
+    save_recent(&file, &list).unwrap();
+    assert_eq!(load_recent(&file), list);
+    let raw = std::fs::read_to_string(&file).unwrap();
+    // G：Windows 上 PathBuf::join 用 `\`，p() 造的 `/tmp/...` 会写成
+    // `/tmp\first`；期望路径用 PathBuf 组装再比对，两平台都过。
+    let expected = list
+        .iter()
+        .map(|path| format!("{}\n", path.display()))
+        .collect::<String>();
+    assert_eq!(raw, expected);
+}

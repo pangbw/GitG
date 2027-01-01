@@ -1,6 +1,6 @@
 //! Git 引擎契约。
 //!
-//! 引擎由单个 worker 独占拥有；每个方法都接收 `&mut self`。
+//! 引擎由单个 worker 独占拥有；除 `open` 构造外每个方法都接收 `&mut self`。
 //! 实现不得通过此 trait 泄漏 `git2`（或任何其他后端）的错误类型。
 
 use std::fmt;
